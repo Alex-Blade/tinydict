@@ -24,6 +24,17 @@ need() { command -v "$1" >/dev/null 2>&1 || { echo "Not found: $1. $2" >&2; exit
 need cargo "Install Rust: https://rustup.rs"
 need rustup "Install rustup: https://rustup.rs"
 
+# Tauri CLI: prefer "cargo tauri"; fall back to the standalone "tauri"
+# (npm package @tauri-apps/cli ships the same CLI without the cargo wrapper).
+if command -v cargo-tauri >/dev/null 2>&1; then
+  TAURI=(cargo tauri)
+elif command -v tauri >/dev/null 2>&1; then
+  TAURI=(tauri)
+else
+  echo "Not found: tauri CLI. Install: cargo install tauri-cli --version \"^2\" or npm i -g @tauri-apps/cli" >&2
+  exit 1
+fi
+
 VERSION="$(grep -m1 '^version' "$ROOT/Cargo.toml" | cut -d'"' -f2)"
 mkdir -p "$OUT"
 
@@ -52,10 +63,10 @@ fi
 # ---------------------------------------------------------------- 1. linux
 build_linux() {
   echo "==> [linux] native build (deb, rpm, AppImage)"
-  ( cd "$ROOT/src-tauri" && cargo tauri build )
+  ( cd "$ROOT/src-tauri" && "${TAURI[@]}" build )
   local bdir="$ROOT/target/release/bundle"
   local f
-  for f in "$bdir"/deb/*.deb "$bdir"/rpm/*.rpm "$bdir"/*.AppImage* "$bdir"/appimage/*.AppImage*; do
+  for f in "$bdir"/deb/*.deb "$bdir"/rpm/*.rpm "$bdir"/*.AppImage* "$bdir"/appimage/*.AppImage* "$bdir"/pacman/*.tar.gz; do
     [ -e "$f" ] && cp "$f" "$OUT/" && echo "  -> $OUT/$(basename "$f")"
   done
 }
@@ -65,13 +76,19 @@ build_windows() {
   need cargo-xwin "Install: cargo install cargo-xwin (CROSS-BUILD.md section 0)"
   need zig "Install zig 0.14.1 (CROSS-BUILD.md section 0)"
   need clang-cl "Install the shim: sudo cp scripts/clang-cl-shim.sh /usr/local/bin/clang-cl (CROSS-BUILD.md section 1.2)"
+  need llvm-rc "Install: sudo apt-get install llvm (tauri-winres compiles the .rc on Linux)"
   need makensis "Install NSIS: sudo apt-get install nsis (needed by 'cargo tauri bundle')"
   # NSIS 3.08 (Debian 12) lacks Win/RestartManager.nsh, required by tauri-bundler >= 2.10.
   if [ -d /usr/share/nsis/Include ] && [ ! -f /usr/share/nsis/Include/Win/RestartManager.nsh ]; then
     echo "==> Fetching NSIS RestartManager.nsh (missing in Debian's nsis 3.08)"
-    curl -sSL --fail -o /usr/share/nsis/Include/Win/RestartManager.nsh \
-      https://raw.githubusercontent.com/nsis-dev/nsis/master/Include/Win/RestartManager.nsh \
-      || echo "  (download failed - bundling may fail; see CROSS-BUILD.md section 1.3)" >&2
+    local url="https://raw.githubusercontent.com/nsis-dev/nsis/master/Include/Win/RestartManager.nsh"
+    local dst="/usr/share/nsis/Include/Win/RestartManager.nsh"
+    if curl -sSL --fail -o "$dst" "$dst" 2>/dev/null \
+       || { command -v sudo >/dev/null 2>&1 && sudo curl -sSL --fail -o "$dst" "$url"; }; then
+      echo "  OK"
+    else
+      echo "  (download failed - bundling may fail; see CROSS-BUILD.md section 1.3)" >&2
+    fi
   fi
 
   ensure_targets x86_64-pc-windows-msvc
@@ -81,7 +98,7 @@ build_windows() {
     && XWIN_ARCH=x86_64 RUSTFLAGS="-C target-feature=+crt-static" \
        cargo xwin build -p tinydict --release --target x86_64-pc-windows-msvc )
   echo "==> [windows] cargo tauri bundle"
-  ( cd "$ROOT/src-tauri" && cargo tauri bundle -t x86_64-pc-windows-msvc )
+  ( cd "$ROOT/src-tauri" && "${TAURI[@]}" bundle -t x86_64-pc-windows-msvc )
 
   local bdir="$ROOT/target/x86_64-pc-windows-msvc/release/bundle"
   local f
@@ -109,7 +126,7 @@ build_macos() {
   local t
   for t in x86_64-apple-darwin aarch64-apple-darwin; do
     echo "==> [macos] $t"
-    ( cd "$ROOT/src-tauri" && cargo tauri build --target "$t" )
+    ( cd "$ROOT/src-tauri" && "${TAURI[@]}" build --target "$t" )
     local arch="${t%%-*}"
     local tmp="$OUT/${arch}tmp"
     bash "$ROOT/scripts/make-appbundle.sh" \

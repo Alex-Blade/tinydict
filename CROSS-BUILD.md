@@ -91,6 +91,9 @@ Notes:
 `tauri-build` → `tauri-winres` → `embed-resource` runs the `.rc` file through a C
 preprocessor (cc-rs) before compiling it. For the `*-pc-windows-msvc` target
 on a non-Windows host, cc-rs looks for **clang-cl**, which Debian does not package.
+Additionally, `tauri-winres` compiles the `.rc` with **`llvm-rc`** on any
+non-Windows host — it must be in PATH (`apt install llvm`).
+
 `scripts/clang-cl-shim.sh` (installed as `/usr/local/bin/clang-cl`) converts
 cl flags and triples into a form understood by `zig cc`:
 - `/imsvc <path>` → dropped (zig ships its own windows headers);
