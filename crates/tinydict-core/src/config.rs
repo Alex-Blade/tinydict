@@ -13,7 +13,14 @@
 //!   "language": "auto",             // auto | en | ru | uk
 //!   "injection": "type",            // type | paste
 //!   "micDevice": "default",         // "default" or a device name
-//!   "autostart": false
+//!   "autostart": false,
+//!   "wakeWord": {                   // voice-activation mode (on-demand)
+//!     "phrase": "hey dict",         // activation phrase (any script)
+//!     "stopPhrase": "",             // stop phrase; empty = same as phrase
+//!     "stopByVoice": false,         // stop recording by voice
+//!     "phonetic": true,             // espeak-ng IPA matching across languages
+//!     "lang": ""                    // session language; empty = by phrase script
+//!   }
 //! }
 //! ```
 
@@ -80,6 +87,56 @@ pub struct TriggerConfig {
     pub hold_key: String,
 }
 
+/// Wake-word ("activation word") settings — the voice-activation mode.
+///
+/// The mode is on-demand (tray / settings toggle): while active, the app
+/// listens continuously for [`WakeWordConfig::phrase`]; on a match it starts
+/// recording. Optionally ([`WakeWordConfig::stop_by_voice`]) recording ends
+/// when the stop phrase is heard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WakeWordConfig {
+    /// Activation phrase, in any script (en/ru/uk recognition; phonetic
+    /// matching normalizes across languages).
+    pub phrase: String,
+    /// Stop phrase for stop-by-voice; empty → same as `phrase`.
+    #[serde(rename = "stopPhrase")]
+    pub stop_phrase: String,
+    /// End recording when the stop phrase is heard (in addition to the hotkey).
+    #[serde(rename = "stopByVoice")]
+    pub stop_by_voice: bool,
+    /// Phonetic (espeak-ng IPA) matching layer: the phrase matches across
+    /// scripts/languages ("дикт" ↔ "dict").
+    pub phonetic: bool,
+    /// Recognition language for the listening session; empty → estimated
+    /// from the phrase's script (Latin → en, Cyrillic → ru+uk, mixed → all).
+    pub lang: String,
+}
+
+impl Default for WakeWordConfig {
+    fn default() -> Self {
+        Self {
+            phrase: "hey dict".to_string(),
+            stop_phrase: String::new(),
+            stop_by_voice: false,
+            phonetic: true,
+            lang: String::new(),
+        }
+    }
+}
+
+impl WakeWordConfig {
+    /// The effective stop phrase (falls back to the activation phrase).
+    pub fn effective_stop_phrase(&self) -> String {
+        let stop = self.stop_phrase.trim();
+        if stop.is_empty() {
+            self.phrase.trim().to_string()
+        } else {
+            stop.to_string()
+        }
+    }
+}
+
 impl Default for TriggerConfig {
     fn default() -> Self {
         Self {
@@ -116,6 +173,9 @@ pub struct Config {
     #[serde(rename = "micDevice")]
     pub mic_device: String,
     pub autostart: bool,
+    /// Wake-word (voice activation) mode settings.
+    #[serde(rename = "wakeWord")]
+    pub wake_word: WakeWordConfig,
 }
 
 impl Default for Config {
@@ -127,6 +187,7 @@ impl Default for Config {
             injection: Injection::Type,
             mic_device: "default".to_string(),
             autostart: false,
+            wake_word: WakeWordConfig::default(),
         }
     }
 }
@@ -158,6 +219,8 @@ impl Config {
         if self.mic_device.trim().is_empty() {
             self.mic_device = "default".to_string();
         }
+        self.wake_word.phrase = self.wake_word.phrase.trim().to_string();
+        self.wake_word.stop_phrase = self.wake_word.stop_phrase.trim().to_string();
     }
 
     /// Trigger spec for the hook layer.
@@ -583,6 +646,31 @@ mod tests {
         assert_eq!(back.injection, Injection::Type);
         assert!(!back.autostart);
         assert_eq!(back.trigger.mode, TriggerMode::Doubletap);
+        assert_eq!(back.wake_word.phrase, "hey dict");
+        assert!(back.wake_word.phonetic);
+        assert!(!back.wake_word.stop_by_voice);
+    }
+
+    #[test]
+    fn wake_word_config_roundtrip_and_defaults() {
+        let raw = r#"{
+            "wakeWord": {
+                "phrase": "hey дикт",
+                "stopPhrase": "stop",
+                "stopByVoice": true,
+                "phonetic": false
+            }
+        }"#;
+        let cfg: Config = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.wake_word.phrase, "hey дикт");
+        assert_eq!(cfg.wake_word.effective_stop_phrase(), "stop");
+        assert!(cfg.wake_word.stop_by_voice);
+        assert!(!cfg.wake_word.phonetic);
+        // Empty stop phrase → falls back to the activation phrase.
+        let mut cfg2: Config = serde_json::from_str(r#"{"wakeWord": {"phrase": " hey dict "}}"#).unwrap();
+        cfg2.validate();
+        assert_eq!(cfg2.wake_word.phrase, "hey dict");
+        assert_eq!(cfg2.wake_word.effective_stop_phrase(), "hey dict");
     }
 
     #[test]

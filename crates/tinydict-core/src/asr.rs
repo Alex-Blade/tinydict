@@ -51,6 +51,11 @@ impl AsrEngine {
         self.models.langs().into_iter().map(String::from).collect()
     }
 
+    /// The loaded models (read-only) — shared with live wake-word sessions.
+    pub fn models(&self) -> &tinyasr::Models {
+        &self.models
+    }
+
     /// Number of threads used at load time (for debugging/About).
     pub fn recommended_threads() -> usize {
         asr_threads()

@@ -6,6 +6,7 @@ const $ = (id) => document.getElementById(id);
 const STATE_NAMES = {
   Idle: "Ready",
   PreparingModels: "Unpacking models…",
+  Listening: "Listening for wake word…",
   Recording: "Recording…",
   Processing: "Recognizing…",
   Injecting: "Injecting text…",
@@ -338,6 +339,11 @@ async function loadConfig() {
   $("maxRecordSec").value = cfg.maxRecordSec;
   $("injection").value = cfg.injection;
   $("autostart").checked = !!cfg.autostart;
+  const ww = cfg.wakeWord || {};
+  $("wakePhrase").value = ww.phrase || "";
+  $("wakeStopPhrase").value = ww.stopPhrase || "";
+  $("wakeStopByVoice").checked = !!ww.stopByVoice;
+  $("wakePhonetic").checked = ww.phonetic !== false;
 
   await refreshMics(cfg.micDevice || "default");
 }
@@ -356,6 +362,12 @@ function collectConfig() {
     injection: $("injection").value,
     micDevice: $("micDevice").value || "default",
     autostart: $("autostart").checked,
+    wakeWord: {
+      phrase: $("wakePhrase").value.trim(),
+      stopPhrase: $("wakeStopPhrase").value.trim(),
+      stopByVoice: $("wakeStopByVoice").checked,
+      phonetic: $("wakePhonetic").checked,
+    },
   };
 }
 

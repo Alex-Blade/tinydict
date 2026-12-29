@@ -12,6 +12,7 @@ pub mod engine;
 pub mod inject;
 pub mod resample;
 pub mod trigger;
+pub mod wakeword;
 pub mod wav;
 
 pub use config::{Config, TriggerMode};

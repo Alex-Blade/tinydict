@@ -30,6 +30,7 @@ use tinydict_core::engine::{self, Engine, EngineState, EngineStatus};
 
 /// Tray icons (embedded — do not depend on where resources are located).
 const ICON_IDLE: &[u8] = include_bytes!("../icons/tray-idle.png");
+const ICON_LISTENING: &[u8] = include_bytes!("../icons/tray-listening.png");
 const ICON_RECORDING: &[u8] = include_bytes!("../icons/tray-recording.png");
 const ICON_PROCESSING: &[u8] = include_bytes!("../icons/tray-processing.png");
 
@@ -297,6 +298,9 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .build()?;
 
     let settings = MenuItemBuilder::new("Settings…").id("settings").build(app)?;
+    let listen = MenuItemBuilder::new("Listen by voice (wake word)")
+        .id("listen")
+        .build(app)?;
     let autostart = CheckMenuItemBuilder::new("Launch at system startup")
         .id("autostart")
         .checked(cfg.autostart)
@@ -310,6 +314,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
             &lang_menu,
             &mode_menu,
             &sep1,
+            &listen,
             &settings,
             &autostart,
             &sep2,
@@ -325,6 +330,10 @@ fn handle_menu_event(app: &AppHandle, event: MenuEvent) {
             let _ = w.show();
             let _ = w.set_focus();
         }
+        return;
+    }
+    if id == "listen" {
+        app.state::<TinyDictState>().engine.toggle_listening();
         return;
     }
     if id == "autostart" {
@@ -421,6 +430,10 @@ fn update_tray(app: &AppHandle, st: &EngineStatus) {
     };
     let (icon, mut tip) = match st.state {
         EngineState::Idle => (ICON_IDLE, "TinyDict — ready".to_string()),
+        EngineState::Listening => (
+            ICON_LISTENING,
+            "TinyDict — listening for the wake word…".to_string(),
+        ),
         EngineState::PreparingModels => (
             ICON_PROCESSING,
             "TinyDict — unpacking models…".to_string(),

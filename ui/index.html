@@ -61,6 +61,30 @@
       </fieldset>
 
       <fieldset>
+        <legend>Wake word (voice activation)</legend>
+        <p class="hint">
+          On-demand mode (tray menu → “Listen by voice”): the app listens
+          continuously for the activation phrase, then starts recording.
+        </p>
+        <label>
+          Activation phrase
+          <input id="wakePhrase" type="text" placeholder="hey dict" autocomplete="off" />
+        </label>
+        <label>
+          Stop phrase (empty = same as activation)
+          <input id="wakeStopPhrase" type="text" placeholder="stop" autocomplete="off" />
+        </label>
+        <label class="checkbox">
+          <input id="wakeStopByVoice" type="checkbox" />
+          Stop recording by voice (stop phrase ends the recording)
+        </label>
+        <label class="checkbox">
+          <input id="wakePhonetic" type="checkbox" />
+          Phonetic matching (same word matches across languages/scripts, e.g. “дикт” ↔ “dict”)
+        </label>
+      </fieldset>
+
+      <fieldset>
         <legend>Text injection</legend>
         <label>
           Method

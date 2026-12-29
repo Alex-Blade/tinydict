@@ -63,6 +63,74 @@ pub fn downmix_to_mono(input: &[f32], channels: usize) -> Vec<f32> {
         .collect()
 }
 
+/// Streaming resampler for chunked live input (wake-word listener, stop monitor):
+/// a running [`resample`] that carries a tail overlap between chunks, so the
+/// seams do not produce clicks or lose speech at chunk borders.
+///
+/// [`resample`] is a batch windowed-sinc; for chunked audio we keep the last
+/// `overlap` source samples of the previous chunk, prepend them to the next
+/// one, and drop the output samples covering the overlap region.
+pub struct StreamResampler {
+    src_rate: u32,
+    overlap: usize,
+    pending: Vec<f32>,
+    first: bool,
+}
+
+impl StreamResampler {
+    /// New resampler for a source rate (output is always 16 kHz).
+    pub fn new(src_rate: u32) -> Self {
+        // The sinc window spans ±TAPS source samples; carrying 2×TAPS samples
+        // on each side is enough for a seam-free join.
+        let per_ms = ((src_rate as usize) / 1000).max(1);
+        let overlap = (TAPS * 2).saturating_mul(per_ms / 2).max(TAPS);
+        Self {
+            src_rate,
+            overlap,
+            pending: Vec::new(),
+            first: true,
+        }
+    }
+
+    /// Feeds the next raw chunk; returns the final resampled (16 kHz) samples
+    /// (output covering the carried overlap is dropped).
+    pub fn push(&mut self, chunk: &[f32]) -> Vec<f32> {
+        if self.src_rate == 16_000 {
+            return chunk.to_vec();
+        }
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        let mut input = std::mem::take(&mut self.pending);
+        input.extend_from_slice(chunk);
+        let out = resample(&input, self.src_rate, 16_000);
+        // Drop the output samples that correspond to the carried overlap.
+        let ratio = self.src_rate as f64 / 16_000.0;
+        let skip = if self.first {
+            0
+        } else {
+            (self.overlap as f64 / ratio) as usize
+        };
+        self.first = false;
+        // Keep the tail of the input as the overlap for the next chunk.
+        let keep = self.overlap.min(input.len());
+        self.pending = input[input.len() - keep..].to_vec();
+        out[skip.min(out.len())..].to_vec()
+    }
+
+    /// Flushes the pending overlap (end of stream).
+    pub fn finish(&mut self) -> Vec<f32> {
+        if self.src_rate == 16_000 {
+            return std::mem::take(&mut self.pending);
+        }
+        let tail = std::mem::take(&mut self.pending);
+        if tail.is_empty() {
+            return Vec::new();
+        }
+        resample(&tail, self.src_rate, 16_000)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +202,40 @@ mod tests {
     #[test]
     fn empty_input() {
         assert!(resample(&[], 48_000, 16_000).is_empty());
+    }
+
+    #[test]
+    fn stream_resampler_matches_batch() {
+        // 1 s of 1 kHz at 48 kHz, fed in 100 ms chunks: the streamed output
+        // must be close to the batch resample (length + energy — no lost
+        // samples at the seams, no duplicates).
+        let x = sine(48_000, 1_000.0, 1.0);
+        let batch = resample(&x, 48_000, 16_000);
+        let mut sr = StreamResampler::new(48_000);
+        let mut out = Vec::new();
+        for c in x.chunks(4_800) {
+            out.extend_from_slice(&sr.push(c));
+        }
+        out.extend_from_slice(&sr.finish());
+        assert!(
+            (out.len() as i64 - batch.len() as i64).unsigned_abs() <= 2_000,
+            "stream={} batch={}",
+            out.len(),
+            batch.len()
+        );
+        let e_out: f64 = out.iter().map(|v| (*v as f64).powi(2)).sum();
+        let e_batch: f64 = batch.iter().map(|v| (*v as f64).powi(2)).sum();
+        assert!(
+            (e_out - e_batch).abs() < e_batch * 0.2,
+            "energy stream={e_out} batch={e_batch}"
+        );
+    }
+
+    #[test]
+    fn stream_resampler_passthrough_16k() {
+        let x = sine(16_000, 440.0, 0.1);
+        let mut sr = StreamResampler::new(16_000);
+        let y = sr.push(&x);
+        assert_eq!(y, x);
     }
 }

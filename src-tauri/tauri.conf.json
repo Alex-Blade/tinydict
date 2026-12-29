@@ -43,6 +43,7 @@
       "../models/silero_vad.onnx.gz": "silero_vad.onnx.gz",
       "../models/tinylid.bin.gz": "tinylid.bin.gz",
       "../models/tinypar.tpar.gz": "tinypar.tpar.gz",
+      "../models/espeak-data.tgz": "espeak-data.tgz",
       "webview2/WebView2Loader.dll": "WebView2Loader.dll"
     },
     "macOS": {

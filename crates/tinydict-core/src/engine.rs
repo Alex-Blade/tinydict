@@ -11,11 +11,12 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::sync::atomic::Ordering;
 
 use crate::asr::AsrEngine;
-use crate::audio::{self, RecordParams};
+use crate::audio;
 use crate::bundle::{self, ModelPaths};
 use crate::config::{Config, Injection};
 use crate::inject::inject;
 use crate::trigger::{Trigger, TriggerEvent, TriggerSpec};
+use crate::wakeword::{self, ListenerEvent};
 
 /// Current engine state (for the tray icon / tooltip).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -23,6 +24,8 @@ pub enum EngineState {
     Idle,
     /// Unpacking/loading models (first run).
     PreparingModels,
+    /// Wake-word mode: listening continuously for the activation phrase.
+    Listening,
     Recording,
     Processing,
     Injecting,
@@ -49,6 +52,8 @@ pub enum EngineCmd {
     Cancel,
     /// Hot reload of the config (the file changed).
     ReloadConfig,
+    /// Toggle wake-word ("listening") mode on/off.
+    ToggleListening,
     /// Shut down the engine.
     Quit,
 }
@@ -58,6 +63,7 @@ enum EngineMsg {
     Trigger(TriggerEvent),
     RecordDone(Result<(Vec<f32>, u32), String>),
     AsrDone(Result<String, String>),
+    Listener(ListenerEvent),
     Cmd(EngineCmd),
 }
 
@@ -89,6 +95,9 @@ impl Engine {
     pub fn reload_config(&self) {
         let _ = self.cmd_tx.send(EngineCmd::ReloadConfig);
     }
+    pub fn toggle_listening(&self) {
+        let _ = self.cmd_tx.send(EngineCmd::ToggleListening);
+    }
     pub fn quit(&self) {
         let _ = self.cmd_tx.send(EngineCmd::Quit);
     }
@@ -114,11 +123,17 @@ struct Worker {
     cfg: Config,
     models: Option<ModelPaths>,
     asr: Option<Arc<AsrEngine>>,
+    /// Unpacked espeak-ng data dir (phonetic matching); None → phonetic off.
+    espeak_data: Option<PathBuf>,
     state: EngineState,
     last_error: Option<String>,
     last_transcript: Option<String>,
     /// Trigger (kept until reload/quit).
     trigger: Option<Trigger>,
+    /// Wake-word listener (Listening state; None otherwise).
+    listener: Option<wakeword::Listener>,
+    /// Stop-by-voice monitor (alive while recording with stopByVoice).
+    stop_monitor: Option<wakeword::StopMonitor>,
     /// Stop flag for the current recording (hold-end / stop / cancel / limit).
     record_stop: Option<Arc<AtomicBool>>,
     /// Channel for worker messages (all components send here).
@@ -133,10 +148,13 @@ fn worker(opts: EngineOpts, cmd_rx: Receiver<EngineCmd>, status_tx: Sender<Engin
         cfg: Config::default(),
         models: None,
         asr: None,
+        espeak_data: None,
         state: EngineState::PreparingModels,
         last_error: None,
         last_transcript: None,
         trigger: None,
+        listener: None,
+        stop_monitor: None,
         record_stop: None,
         msg_tx: msg_tx.clone(),
         status_tx: status_tx.clone(),
@@ -163,13 +181,18 @@ fn worker(opts: EngineOpts, cmd_rx: Receiver<EngineCmd>, status_tx: Sender<Engin
             EngineMsg::Cmd(EngineCmd::ReloadConfig) => {
                 w.load_config_and_models();
                 w.install_trigger();
+                w.restart_listener_if_active();
             }
+            EngineMsg::Cmd(EngineCmd::ToggleListening) => w.on_toggle_listening(),
             EngineMsg::Trigger(ev) => w.on_trigger(ev),
             EngineMsg::RecordDone(res) => w.on_record_done(res),
             EngineMsg::AsrDone(res) => w.on_asr_done(res),
+            EngineMsg::Listener(ev) => w.on_listener_event(ev),
         }
     }
 
+    w.listener = None; // drop → stop + join
+    w.stop_monitor = None;
     w.trigger = None; // drop → request_stop
     w.stop_recording();
     w.set_state(EngineState::Idle);
@@ -216,6 +239,118 @@ impl Worker {
                 log::error!("tinydict: {e}");
             }
         }
+        // espeak-ng data (phonetic wake-word matching): optional — a missing
+        // resource only turns the phonetic layer off.
+        match bundle::ensure_espeak_data(&self.opts.resource_dir, &self.opts.app_data_dir) {
+            Ok(dir) => self.espeak_data = Some(dir),
+            Err(e) => {
+                log::warn!("tinydict: espeak data unavailable ({e}) — phonetic matching off");
+            }
+        }
+    }
+
+    /// Listener/monitor session languages: the config override, otherwise
+    /// estimated from the phrase's script (see [`wakeword::estimate_langs`]).
+    fn listener_langs_for(&self, phrase: &str) -> Vec<String> {
+        let all: Vec<String> = self
+            .asr
+            .as_ref()
+            .map(|a| a.languages())
+            .unwrap_or_else(|| vec!["en".to_string()]);
+        let override_lang = self.cfg.wake_word.lang.trim();
+        if !override_lang.is_empty() {
+            let lang = override_lang.to_string();
+            if all.is_empty() || all.iter().any(|l| *l == lang) {
+                return vec![lang];
+            }
+        }
+        wakeword::estimate_langs(phrase, &all)
+    }
+
+    fn on_toggle_listening(&mut self) {
+        match self.state {
+            EngineState::Listening => {
+                self.stop_listener();
+                self.set_state(EngineState::Idle);
+                log::info!("tinydict: listening mode off");
+            }
+            EngineState::Idle => {
+                if self.asr.is_none() {
+                    self.last_error = Some("models not loaded — listening unavailable".into());
+                    self.set_state(self.state); // resend the error into the status
+                    return;
+                }
+                let phrase = self.cfg.wake_word.phrase.trim().to_string();
+                if phrase.is_empty() {
+                    self.last_error =
+                        Some("wake phrase not set — open Settings and set it".into());
+                    self.set_state(self.state);
+                    return;
+                }
+                let Some(asr) = self.asr.clone() else {
+                    return;
+                };
+                let opts = wakeword::ListenerOpts {
+                    device: if self.cfg.mic_device.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.cfg.mic_device.clone())
+                    },
+                    langs: self.listener_langs_for(&phrase),
+                    phrase,
+                    phonetic: self.cfg.wake_word.phonetic && self.espeak_data.is_some(),
+                    espeak_data_dir: self
+                        .espeak_data
+                        .clone()
+                        .unwrap_or_else(std::env::temp_dir),
+                };
+                let tx = self.msg_tx.clone();
+                self.listener = Some(wakeword::Listener::spawn(asr, opts, move |ev| {
+                    let _ = tx.send(EngineMsg::Listener(ev));
+                }));
+                self.set_state(EngineState::Listening);
+                log::info!("tinydict: listening mode on");
+            }
+            // Recording/Processing/Injecting/PreparingModels — ignore.
+            _ => {}
+        }
+    }
+
+    fn stop_listener(&mut self) {
+        if let Some(mut l) = self.listener.take() {
+            l.stop();
+        }
+    }
+
+    /// Config reload while listening: restart the listener with the new phrase.
+    fn restart_listener_if_active(&mut self) {
+        if self.state == EngineState::Listening {
+            self.stop_listener();
+            self.set_state(EngineState::Idle);
+            self.on_toggle_listening(); // Idle → Listening with the new config
+        }
+    }
+
+    fn on_listener_event(&mut self, ev: ListenerEvent) {
+        match ev {
+            ListenerEvent::Wake => {
+                if self.state != EngineState::Listening {
+                    return; // toggled off meanwhile
+                }
+                log::info!("tinydict: wake word detected — starting recording");
+                self.stop_listener();
+                self.start_recording();
+            }
+            ListenerEvent::Failed(e) => {
+                self.last_error = Some(format!("wake listener: {e}"));
+                self.stop_listener();
+                if self.state == EngineState::Listening {
+                    self.set_state(EngineState::Idle);
+                } else {
+                    self.set_state(self.state); // just resend the error
+                }
+            }
+        }
     }
 
     fn install_trigger(&mut self) {
@@ -245,14 +380,24 @@ impl Worker {
             // Toggle mode (plan, M2): first press — start, second — stop.
             TriggerEvent::DoubleTap | TriggerEvent::Combo => match self.state {
                 EngineState::Idle => self.start_recording(),
+                // Hotkey during listening — hand the mic over to recording.
+                EngineState::Listening => {
+                    self.stop_listener();
+                    self.start_recording();
+                }
                 EngineState::Recording => self.stop_recording(),
                 _ => {} // Processing/Injecting — ignored silently.
             },
             TriggerEvent::HoldStart => {
-                if self.state == EngineState::Idle {
-                    self.start_recording();
+                match self.state {
+                    EngineState::Idle => self.start_recording(),
+                    EngineState::Listening => {
+                        self.stop_listener();
+                        self.start_recording();
+                    }
+                    // In Recording/Processing/Injecting — ignored silently.
+                    _ => {}
                 }
-                // In Recording/Processing/Injecting — ignored silently.
             }
             TriggerEvent::HoldEnd => {
                 if self.state == EngineState::Recording {
@@ -265,6 +410,11 @@ impl Worker {
     fn on_toggle(&mut self) {
         match self.state {
             EngineState::Idle => self.start_recording(),
+            EngineState::Listening => {
+                // Manual toggle during listening — hand the mic to recording.
+                self.stop_listener();
+                self.start_recording();
+            }
             EngineState::Recording => self.stop_recording(),
             _ => {}
         }
@@ -301,17 +451,45 @@ impl Worker {
         log::info!("tinydict: recording: microphone={:?}", device);
         let max_secs = self.cfg.max_record_sec;
         let tx = self.msg_tx.clone();
+
+        // Stop-by-voice: tap the recording stream into a monitor session.
+        let tap = if self.cfg.wake_word.stop_by_voice {
+            Some(audio::ChunkBuf::new(128))
+        } else {
+            None
+        };
+        let tap_for_record = tap.clone();
+        let stop_for_monitor = stop.clone();
+
         std::thread::Builder::new()
             .name("tinydict-record".into())
             .spawn(move || {
-                let res = audio::record(RecordParams {
+                let res = audio::record(audio::RecordParams {
                     device: device.as_deref(),
                     max_secs,
                     stop,
+                    tap: tap_for_record,
                 });
                 let _ = tx.send(EngineMsg::RecordDone(res));
             })
             .expect("spawn record thread");
+
+        if let Some(tap) = tap {
+            if let Some(asr) = self.asr.clone() {
+                let phrase = self.cfg.wake_word.effective_stop_phrase();
+                let langs = self.listener_langs_for(&phrase);
+                let monitor = wakeword::StopMonitor::spawn(
+                    asr,
+                    phrase,
+                    self.cfg.wake_word.phonetic && self.espeak_data.is_some(),
+                    self.espeak_data.clone().unwrap_or_else(std::env::temp_dir),
+                    langs,
+                    tap,
+                    stop_for_monitor,
+                );
+                self.stop_monitor = Some(monitor);
+            }
+        }
         self.set_state(EngineState::Recording);
     }
 
@@ -321,8 +499,15 @@ impl Worker {
         }
     }
 
+    fn stop_stop_monitor(&mut self) {
+        if let Some(mut m) = self.stop_monitor.take() {
+            m.stop();
+        }
+    }
+
     fn on_record_done(&mut self, res: Result<(Vec<f32>, u32), String>) {
         self.record_stop = None;
+        self.stop_stop_monitor();
         match res {
             Ok((samples, _rate)) => {
                 log::info!(

@@ -58,17 +58,58 @@ pub struct RecordParams<'a> {
     pub max_secs: u32,
     /// External stop flag (hold-end / cancel / limit).
     pub stop: Arc<AtomicBool>,
+    /// Optional tap: every captured mono chunk (native rate) is also pushed
+    /// here (best effort — the audio callback never blocks; over-capacity
+    /// drops the oldest chunk). Used by the wake-word stop monitor.
+    pub tap: Option<Arc<ChunkBuf>>,
 }
 
-/// Record until `stop` or `max_secs`. Returns (16 kHz mono f32, native rate).
-///
-/// Device errors during recording (switching/disconnecting) are handled
-/// gracefully: we return what has already been recorded; if nothing was recorded — `Err`.
-pub fn record(params: RecordParams) -> Result<(Vec<f32>, u32), String> {
-    let host = cpal::default_host();
-    let device = pick_device(&host, params.device)?;
+/// One captured chunk for the tap: mono samples at the native device rate.
+#[derive(Debug, Clone)]
+pub struct TapChunk {
+    pub rate: u32,
+    pub samples: Vec<f32>,
+}
 
-    // Config: first native 16 kHz (if supported), otherwise default.
+/// A chunk buffer shared between the audio callback and a consumer thread
+/// (wake listener / stop monitor): `push` never blocks (the oldest chunk is
+/// dropped when the buffer is full), `drain` takes everything at once.
+pub struct ChunkBuf {
+    inner: Mutex<std::collections::VecDeque<TapChunk>>,
+    cap: usize,
+}
+
+impl ChunkBuf {
+    pub fn new(cap: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(std::collections::VecDeque::with_capacity(cap)),
+            cap: cap.max(1),
+        })
+    }
+
+    /// Push a chunk from the audio callback (never blocks; drops old data).
+    pub fn push(&self, rate: u32, samples: Vec<f32>) {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= self.cap {
+            q.pop_front();
+        }
+        q.push_back(TapChunk { rate, samples });
+    }
+
+    /// Take all pending chunks.
+    pub fn drain(&self) -> Vec<TapChunk> {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q).into_iter().collect()
+    }
+}
+
+/// Input device + config choice shared by recording and the wake listener:
+/// first try a native 16 kHz config, otherwise the device default.
+pub fn choose_input(
+    device: Option<&str>,
+) -> Result<(cpal::Device, u32, u16, SampleFormat), String> {
+    let host = cpal::default_host();
+    let device = pick_device(&host, device)?;
     let mut chosen: Option<(u32, u16, SampleFormat)> = None; // (rate, channels, format)
     if let Ok(configs) = device.supported_input_configs() {
         for range in configs {
@@ -87,12 +128,21 @@ pub fn record(params: RecordParams) -> Result<(Vec<f32>, u32), String> {
             (cfg.sample_rate(), cfg.channels(), cfg.sample_format())
         }
     };
+    Ok((device, native_rate, channels, format))
+}
+
+/// Record until `stop` or `max_secs`. Returns (16 kHz mono f32, native rate).
+///
+/// Device errors during recording (switching/disconnecting) are handled
+/// gracefully: we return what has already been recorded; if nothing was recorded — `Err`.
+pub fn record(params: RecordParams) -> Result<(Vec<f32>, u32), String> {
+    let (device, native_rate, channels, format) = choose_input(params.device)?;
     log::info!(
         "tinydict: recording: config {} Hz, {} ch., {:?} ({})",
         native_rate,
         channels,
         format,
-        if chosen.is_some() {
+        if native_rate == 16_000 {
             "native 16 kHz"
         } else {
             "device default"
@@ -115,10 +165,15 @@ pub fn record(params: RecordParams) -> Result<(Vec<f32>, u32), String> {
     let cb_buffer = buffer.clone();
     let cb_limit = limit_hit.clone();
     let cb_stop = params.stop.clone();
+    let cb_tap = params.tap.clone();
     let data_cb = move |data: &cpal::Data, _: &cpal::InputCallbackInfo| {
         let Some(mono) = convert_to_mono_f32(data, channels) else {
             return; // non-standard format — skip the buffer
         };
+        // Tap for the wake-word stop monitor (best effort, never blocks).
+        if let Some(buf) = &cb_tap {
+            buf.push(native_rate, mono.clone());
+        }
         let mut buf = cb_buffer.lock().unwrap_or_else(|e| e.into_inner());
         buf.extend_from_slice(&mono);
         if buf.len() >= max_raw_samples {
@@ -221,7 +276,7 @@ pub fn record(params: RecordParams) -> Result<(Vec<f32>, u32), String> {
     Ok((samples, native_rate))
 }
 
-fn pick_device(host: &cpal::Host, wanted: Option<&str>) -> Result<cpal::Device, String> {
+pub(crate) fn pick_device(host: &cpal::Host, wanted: Option<&str>) -> Result<cpal::Device, String> {
     let wanted = wanted.filter(|s| *s != "default" && !s.trim().is_empty());
     if let Some(name) = wanted {
         if let Ok(devices) = host.input_devices() {
@@ -238,7 +293,7 @@ fn pick_device(host: &cpal::Host, wanted: Option<&str>) -> Result<cpal::Device, 
 }
 
 /// Converts a cpal::Data buffer to f32 mono (downmix + format conversion).
-fn convert_to_mono_f32(data: &cpal::Data, channels: u16) -> Option<Vec<f32>> {
+pub(crate) fn convert_to_mono_f32(data: &cpal::Data, channels: u16) -> Option<Vec<f32>> {
     let ch = channels.max(1) as usize;
     let frames = data.len() / ch;
     let mono: Vec<f32> = match data.sample_format() {

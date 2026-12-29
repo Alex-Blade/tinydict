@@ -56,6 +56,12 @@ label.checkbox {
   gap: 8px;
 }
 
+p.hint {
+  margin: 4px 0 8px;
+  font-size: 0.85em;
+  opacity: 0.75;
+}
+
 input[type="text"],
 input[type="number"],
 select {
