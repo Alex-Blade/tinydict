@@ -108,6 +108,12 @@ build_windows() {
   local exe="$ROOT/target/x86_64-pc-windows-msvc/release/tinydict.exe"
   [ -e "$exe" ] && cp "$exe" "$OUT/TinyDict_${VERSION}_x64.exe" \
     && echo "  -> $OUT/TinyDict_${VERSION}_x64.exe"
+  # The portable exe resolves resource_dir to its own folder, so the models and
+  # the espeak data must sit beside it (the NSIS installer bundles them instead).
+  local m
+  for m in "$ROOT"/models/*.gz "$ROOT"/models/espeak-data.tgz; do
+    [ -e "$m" ] && cp "$m" "$OUT/" && echo "  -> $OUT/$(basename "$m")"
+  done
 }
 
 # ---------------------------------------------------------------- 3. macos
