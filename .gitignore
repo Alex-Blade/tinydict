@@ -3,6 +3,7 @@
 /ui/dist/
 /models/*.gz
 /models/*.tzf
+/models/*.tgz
 /models/*.onnx
 /models/*.bin
 /models/*.tpar
@@ -10,3 +11,4 @@
 /dist/
 /dumps/
 *.dmp
+scripts/espeak-gen/target/

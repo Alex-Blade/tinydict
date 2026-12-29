@@ -1,0 +1,15 @@
+[package]
+name = "espeak-gen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Isolated from the main workspace: the `bundled-data` feature must not leak
+# into tinydict-core's dependency graph (it would embed ~13 MB of data into
+# every build of the app).
+[workspace]
+
+[dependencies]
+espeak-ng = { version = "0.4", features = ["bundled-data"] }
+flate2 = "1.2"
+tar = "0.4"
