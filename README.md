@@ -11,26 +11,36 @@ Full plan — in [`tinydict-plan.md`](tinydict-plan.md).
 - **Trigger**: double press of a rare key (Right Ctrl / Right Cmd by default),
   hold-to-talk mode, customizable key combination. All hook events
   pass through — nothing is suppressed.
+- **Wake word (voice activation)**: on-demand mode (tray → "Listen by voice"):
+  the app listens continuously for a configurable activation phrase (any
+  script — en/ru/uk recognition + espeak-ng phonetic matching across
+  languages/scripts), then starts recording. Optional stop-by-voice during
+  recording. Same tinyasr models, no extra recognition engine. The listening
+  session is pinned to the phrase's language (by script: Latin → en,
+  Cyrillic → ru/uk; override via `wakeWord.lang`) — single short utterances
+  in a multi-language session are unreliable, and one language per re-decode
+  is cheaper.
 - **Languages**: en / ru / uk + auto-detection (tinylid); ru on uncertainty.
 - **Recording**: cpal, native device rate → custom windowed-sinc resampler → 16 kHz mono;
   duration limit 10–600 s (default 120).
 - **Text injection**: character-by-character typing (enigo) or clipboard + Ctrl/Cmd+V (with clipboard
   save/restore).
-- **Tray indicator**: three icons (idle / recording / processing) + dynamic tooltip;
-  menu: language, trigger mode, settings, autostart, quit.
-- **Models** (~38 MB gzip) are embedded in the installer and unpacked into the app-data dir
-  on first run with integrity check (gzip CRC).
+- **Tray indicator**: four icons (idle / listening / recording / processing) + dynamic tooltip;
+  menu: language, trigger mode, listen by voice, settings, autostart, quit.
+- **Models** (~38 MB gzip + ~5 MB espeak data) are embedded in the installer and unpacked into
+  the app-data dir on first run with integrity check (gzip CRC).
 - Settings — JSON in the config-dir, hot reload; settings window built on Tauri (vanilla JS).
 
 ## Structure
 
 ```
 crates/tinydict-core      # all logic: config, trigger (win/mac hooks), audio, resample,
-                          # bundle (gz→app-data), asr (tinyasr+lid), inject, engine
+                          # bundle (gz→app-data), asr (tinyasr+lid), inject, wakeword, engine
 crates/tinydict-harness   # CLI for development/smoke tests
+scripts/espeak-gen        # generator for the espeak-ng data subset (models/espeak-data.tgz)
 src-tauri                 # Tauri shell: tray + menu + settings window
 ui/                       # settings frontend (vanilla JS, no bundler)
-models/                   # gz models (gitignored; see scripts/fetch-models.sh)
+models/                   # gz models + espeak data (gitignored; see scripts/fetch-*.sh)
 ```
 
 ## Building
@@ -39,6 +49,7 @@ Requirements: Rust ≥ 1.85 (edition 2024), one-time internet access for the mod
 
 ```sh
 bash scripts/fetch-models.sh          # download models into ./models
+bash scripts/fetch-espeak-data.sh     # build the espeak-ng data subset (wake-word phonetics)
 cargo test --workspace                # core unit tests
 cargo run -p tinydict                 # tauri dev (settings window + tray)
 ```
@@ -75,10 +86,19 @@ cargo run -p tinydict-harness -- list-mics
 cargo run -p tinydict-harness -- record 5 --out rec.wav        # record from the microphone
 cargo run -p tinydict-harness -- transcribe --file rec.wav --models models
 cargo run -p tinydict-harness -- type "hello"                  # text injection
-cargo run -p tinydict-harness -- engine --models models        # full engine, stdin: <Enter>=toggle, q=quit
+cargo run -p tinydict-harness -- engine --models models        # full engine, stdin: <Enter>=toggle, l=listen, q=quit
+cargo run -p tinydict-harness -- wakeword --phrase "hey dict" --tts "hey dict"   # wake-word bench
+cargo run -p tinydict-harness -- wakeword-live --phrase "hey dict"               # real listener on the mic
 ```
 
 `transcribe` prints the lid result and the text; `TINYDEBUG_LID=1` adds VAD diagnostics.
+
+`wakeword` is the wake-word pipeline bench: it builds a timeline from
+espeak-ng-synthesized phrases (`--tts`, `--tts-ru`) and/or WAV files
+(`--file`), feeds it through a live tinyasr `Session` in 250 ms chunks (like
+the real listener), runs the phrase matcher, and prints detection hits,
+latency, CPU time and RTF. `wakeword-live` runs the real `Listener` on the
+real microphone (prints when the phrase is detected).
 
 ## Configuration
 
@@ -92,9 +112,43 @@ cargo run -p tinydict-harness -- engine --models models        # full engine, st
   "language": "auto",
   "injection": "type",
   "micDevice": "default",
-  "autostart": false
+  "autostart": false,
+  "wakeWord": {
+    "phrase": "hey dict",
+    "stopPhrase": "",
+    "stopByVoice": false,
+    "phonetic": true,
+    "lang": ""
+  }
 }
 ```
+
+`wakeWord.lang`: empty → the listening session's language is estimated from
+the phrase's script (Latin → en, Cyrillic → ru+uk, mixed → all model
+languages); set it explicitly (e.g. `"en"`) to pin the session to one
+language — useful when the phrase is written in one script but spoken in
+another (the phonetic layer then matches across scripts). Pinning one
+language also halves the re-decode cost (a multi-language session runs one
+full-context pass per language).
+
+### Wake-word mode: measured behaviour (real speech, 4-core VM)
+
+Validated with YouTube audio + ground-truth captions (TED-Ed "Glue or tape?"
+with author captions; Shukshin "Охота жить", professional reading):
+
+- Recognition on human speech is near-verbatim (en and ru); single-word and
+  multi-word phrases both detect; unrelated speech produces no triggers.
+- CPU: ~0.07 cpu-s per audio-s of silence (idle); 0.24–0.38 during English
+  speech (en-pinned session); up to ~0.55 during continuous Russian speech
+  (ru+uk session — pin `lang: "ru"` to halve it).
+- **Latency**: words commit at turn end — after a pause (end-of-turn head at
+  0.24–0.48 s of silence) or after 3 s of silence. Say the wake phrase and
+  **pause briefly afterwards** for fast detection; mid-sentence without a
+  pause, detection waits for the turn to end (measured: up to ~13 s on
+  continuous narration with no pauses).
+- Prefer 2+ word phrases: fewer false triggers, and a commit batch may
+  contain several sentences (the matcher checks every word, mid-batch
+  included).
 
 Key names are Windows VK names (`RControl`, `RShift`, `RWin`, …) on Windows and
 macOS keycode names (`RCommand`, `RShift`, …) on macOS; the tables are in `config.rs`.
@@ -124,3 +178,5 @@ Real installer builds — in CI (`.github/workflows/ci.yml`: matrix ubuntu/windo
 - tinyasr en-ru-uk models: Apache-2.0, © Telegram Messenger LLC / Dmytro Karaush
   (attribution — in the settings window, "About" section/footer).
 - YODAS v3 dataset: CC BY 3.0.
+- espeak-ng data subset (wake-word phonetics): GPL-3.0-or-later, © eSpeak NG contributors
+  (the data is extracted from the pure-Rust [espeak-ng crate](https://crates.io/crates/espeak-ng)).
