@@ -24,15 +24,15 @@
         </label>
         <label>
           Double-tap key
-          <input id="doubleTapKey" type="text" placeholder="RControl" spellcheck="false" />
+          <button type="button" class="keybind" id="doubleTapKey" data-kind="single" data-value=""></button>
         </label>
         <label>
-          Combination (e.g. Ctrl+Alt+Space)
-          <input id="combo" type="text" placeholder="Ctrl+Alt+Space" spellcheck="false" />
+          Combination (at least one modifier + a key)
+          <button type="button" class="keybind" id="combo" data-kind="combo" data-value=""></button>
         </label>
         <label>
           Hold key
-          <input id="holdKey" type="text" placeholder="RControl" spellcheck="false" />
+          <button type="button" class="keybind" id="holdKey" data-kind="single" data-value=""></button>
         </label>
       </fieldset>
 

@@ -46,12 +46,294 @@ async function refreshMics(preferred) {
   if (sel.value !== wanted) sel.value = "default";
 }
 
+// ---------------------------------------------------------------------------
+// Key-capture buttons (game-style bindings): click the button, press the key,
+// see the result. The raw backend value (config.rs key names) lives in
+// data-value; the button shows a pretty label.
+// ---------------------------------------------------------------------------
+
+const IS_MAC = /mac/i.test(navigator.platform || navigator.userAgent || "");
+
+// DOM event.code → backend key name (tinydict-core config.rs combo_key_code).
+const NAMED_CODES = {
+  Space: "Space",
+  Enter: "Enter",
+  NumpadEnter: "Enter",
+  Tab: "Tab",
+  Escape: "Escape",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Minus: "Minus",
+  Equal: "Equal",
+  BracketLeft: "BracketLeft",
+  BracketRight: "BracketRight",
+  Semicolon: "Semicolon",
+  Quote: "Quote",
+  Comma: "Comma",
+  Period: "Period",
+  Slash: "Slash",
+  Backslash: "Backslash",
+  Backquote: "Grave",
+};
+
+// event.code → modifier group (for combos).
+const MODIFIER_CODES = {
+  ControlLeft: "ctrl",
+  ControlRight: "ctrl",
+  ShiftLeft: "shift",
+  ShiftRight: "shift",
+  AltLeft: "alt",
+  AltRight: "alt",
+  MetaLeft: "meta",
+  MetaRight: "meta",
+};
+
+// Backend name of the right-side modifier, per platform (single-key fields).
+const RIGHT_MOD_NAMES = IS_MAC
+  ? { ctrl: "RControl", shift: "RShift", alt: "ROption", meta: "RCommand" }
+  : { ctrl: "RControl", shift: "RShift", alt: "RAlt", meta: "RWin" };
+
+// Backend key name → pretty display.
+const KEY_DISPLAY = {
+  space: "Space",
+  enter: "Enter",
+  return: "Enter",
+  tab: "Tab",
+  escape: "Esc",
+  esc: "Esc",
+  backspace: "Backspace",
+  delete: "Delete",
+  forwarddelete: "Delete",
+  minus: "-",
+  equal: "=",
+  bracketleft: "[",
+  bracketright: "]",
+  semicolon: ";",
+  quote: "'",
+  comma: ",",
+  period: ".",
+  slash: "/",
+  backslash: "\\",
+  grave: "`",
+  fn: "Fn / Globe",
+};
+
+// Backend name of a standalone rare key → pretty display.
+const SINGLE_DISPLAY = {
+  rcontrol: "Right Ctrl",
+  rshift: "Right Shift",
+  rwin: "Right Win",
+  ralt: "Right Alt",
+  roption: "Right Option",
+  rcommand: "Right Cmd",
+  rcmd: "Right Cmd",
+  fn: "Fn / Globe",
+};
+
+function prettyKeyName(lower) {
+  if (KEY_DISPLAY[lower]) return KEY_DISPLAY[lower];
+  if (/^f([1-9]|1[0-2])$/.test(lower)) return lower.toUpperCase();
+  if (lower.length === 1) return lower.toUpperCase();
+  return lower;
+}
+
+function prettySingle(raw) {
+  const lower = raw.trim().toLowerCase();
+  if (SINGLE_DISPLAY[lower]) return SINGLE_DISPLAY[lower];
+  return prettyKeyName(lower);
+}
+
+function modLabel(m) {
+  if (m === "meta") return IS_MAC ? "Cmd" : "Win";
+  if (m === "alt") return IS_MAC ? "Option" : "Alt";
+  return m[0].toUpperCase() + m.slice(1); // Ctrl / Shift
+}
+
+function prettyCombo(raw) {
+  return raw
+    .split("+")
+    .map((p) => {
+      const l = p.trim().toLowerCase();
+      switch (l) {
+        case "ctrl":
+        case "control":
+          return "Ctrl";
+        case "alt":
+        case "option":
+          return IS_MAC ? "Option" : "Alt";
+        case "shift":
+          return "Shift";
+        case "win":
+        case "meta":
+        case "super":
+        case "cmd":
+        case "command":
+          return IS_MAC ? "Cmd" : "Win";
+        default:
+          return prettyKeyName(l);
+      }
+    })
+    .join(" + ");
+}
+
+// DOM event → backend key name, or null if the key can't be a trigger.
+function codeToKeyName(e) {
+  if (NAMED_CODES[e.code]) return NAMED_CODES[e.code];
+  if (/^Key[A-Z]$/.test(e.code)) return e.code.slice(3);
+  if (/^Digit[0-9]$/.test(e.code)) return e.code.slice(5);
+  if (/^Numpad[0-9]$/.test(e.code)) return e.code.slice(6);
+  if (/^F([1-9]|1[0-2])$/.test(e.code)) return e.code;
+  return null;
+}
+
+function renderKeyBind(btn) {
+  if (btn.classList.contains("listening")) return;
+  const raw = btn.dataset.value || "";
+  btn.classList.toggle("empty", !raw);
+  if (!raw) {
+    btn.textContent =
+      btn.dataset.kind === "combo"
+        ? "Not set — click and press a combination"
+        : "Click and press a key";
+    return;
+  }
+  btn.textContent =
+    btn.dataset.kind === "combo" ? prettyCombo(raw) : prettySingle(raw);
+}
+
+function setKeyBind(id, raw) {
+  const btn = $(id);
+  btn.dataset.value = (raw || "").trim();
+  renderKeyBind(btn);
+}
+
+function showHint(btn, text) {
+  const hint = btn.parentElement.querySelector(".kb-hint");
+  if (hint) hint.textContent = text;
+}
+
+// Active capture: { btn, kind, mods:Set } — null when no capture is running.
+let capture = null;
+
+function startCapture(btn) {
+  if (capture) stopCapture(); // one capture at a time
+  capture = { btn, kind: btn.dataset.kind, mods: new Set() };
+  btn.classList.add("listening");
+  btn.classList.remove("empty");
+  btn.textContent =
+    capture.kind === "combo" ? "Press a combination…" : "Press a key…";
+  showHint(btn, "");
+}
+
+function stopCapture() {
+  if (!capture) return;
+  const { btn } = capture;
+  capture = null;
+  btn.classList.remove("listening");
+  showHint(btn, "");
+  renderKeyBind(btn);
+}
+
+function comboLiveText(mods) {
+  const parts = [...mods].map(modLabel);
+  return parts.length
+    ? `${parts.join(" + ")} + press a key…`
+    : "Press a combination…";
+}
+
+function onCaptureKeydown(e) {
+  if (!capture) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.repeat) return;
+  const { btn, kind, mods } = capture;
+
+  // Escape cancels the capture (same as clicking elsewhere / losing focus).
+  if (e.code === "Escape") {
+    stopCapture();
+    return;
+  }
+
+  const mod = MODIFIER_CODES[e.code];
+  if (mod) {
+    if (kind === "combo") {
+      mods.add(mod);
+      btn.textContent = comboLiveText(mods);
+    } else if (e.code.endsWith("Right")) {
+      // Right-side modifiers are valid standalone keys.
+      setKeyBind(btn.id, RIGHT_MOD_NAMES[mod]);
+      stopCapture();
+    } else {
+      showHint(
+        btn,
+        "Left modifiers can't be a key on their own — press the right-side one, or use the Combination field."
+      );
+    }
+    return;
+  }
+
+  // Globe / Fn key (macOS).
+  if (e.key === "🌐" || e.code === "Fn") {
+    if (kind === "single" && IS_MAC) {
+      setKeyBind(btn.id, "Fn");
+      stopCapture();
+    } else {
+      showHint(btn, "Fn / Globe can't be used here.");
+    }
+    return;
+  }
+
+  const name = codeToKeyName(e);
+  if (!name) {
+    showHint(btn, "This key can't be used as a trigger.");
+    return;
+  }
+
+  if (kind === "single") {
+    setKeyBind(btn.id, name);
+    stopCapture();
+    return;
+  }
+
+  // Combo: at least one modifier must be held.
+  if (mods.size === 0) {
+    showHint(btn, "A combination needs at least one modifier (Ctrl / Alt / Shift / Win).");
+    return;
+  }
+  // Reserved combos (mirrors validate_combo in config.rs) — instant feedback.
+  if (!IS_MAC && mods.has("alt") && name === "Space" && !mods.has("ctrl") && !mods.has("shift") && !mods.has("meta")) {
+    showHint(btn, "Alt+Space is reserved by Windows.");
+    return;
+  }
+  if (IS_MAC && mods.has("meta") && name === "Space") {
+    showHint(btn, "Cmd+Space is reserved by macOS (Spotlight / input sources).");
+    return;
+  }
+  const parts = [];
+  if (mods.has("ctrl")) parts.push("Ctrl");
+  if (mods.has("alt")) parts.push("Alt");
+  if (mods.has("shift")) parts.push("Shift");
+  if (mods.has("meta")) parts.push("Cmd"); // parsed as meta on both platforms
+  parts.push(name);
+  setKeyBind(btn.id, parts.join("+"));
+  stopCapture();
+}
+
+function onCaptureKeyup(e) {
+  if (!capture || capture.kind !== "combo") return;
+  const mod = MODIFIER_CODES[e.code];
+  if (mod) {
+    capture.mods.delete(mod);
+    capture.btn.textContent = comboLiveText(capture.mods);
+  }
+}
+
 async function loadConfig() {
   const cfg = await invoke("get_config");
   $("mode").value = cfg.trigger.mode;
-  $("doubleTapKey").value = cfg.trigger.doubleTapKey || "";
-  $("combo").value = cfg.trigger.combo || "";
-  $("holdKey").value = cfg.trigger.holdKey || "";
+  setKeyBind("doubleTapKey", cfg.trigger.doubleTapKey || "");
+  setKeyBind("combo", cfg.trigger.combo || "");
+  setKeyBind("holdKey", cfg.trigger.holdKey || "");
   $("language").value = cfg.language;
   $("maxRecordSec").value = cfg.maxRecordSec;
   $("injection").value = cfg.injection;
@@ -61,13 +343,13 @@ async function loadConfig() {
 }
 
 function collectConfig() {
-  const combo = $("combo").value.trim();
+  const combo = $("combo").dataset.value.trim();
   return {
     trigger: {
       mode: $("mode").value,
-      doubleTapKey: $("doubleTapKey").value.trim() || "RControl",
+      doubleTapKey: $("doubleTapKey").dataset.value || "RControl",
       combo: combo.length ? combo : null,
-      holdKey: $("holdKey").value.trim() || "RControl",
+      holdKey: $("holdKey").dataset.value || "RControl",
     },
     maxRecordSec: parseInt($("maxRecordSec").value, 10) || 120,
     language: $("language").value,
@@ -105,6 +387,18 @@ async function init() {
   window.__TAURI__.event.listen("engine-status", (e) => renderStatus(e.payload));
   $("settings").addEventListener("submit", save);
   $("mic-refresh").addEventListener("click", () => refreshMics(null));
+
+  // Key-capture buttons.
+  for (const btn of document.querySelectorAll(".keybind")) {
+    const hint = document.createElement("div");
+    hint.className = "kb-hint";
+    btn.insertAdjacentElement("afterend", hint);
+    btn.addEventListener("click", () => startCapture(btn));
+    renderKeyBind(btn);
+  }
+  window.addEventListener("keydown", onCaptureKeydown);
+  window.addEventListener("keyup", onCaptureKeyup);
+  window.addEventListener("blur", stopCapture);
 }
 
 init();

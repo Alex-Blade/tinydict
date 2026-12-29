@@ -94,6 +94,41 @@ button {
 
 button:hover { filter: brightness(1.08); }
 
+/* Key-capture buttons (game-style bindings): click, press the key, see it. */
+button.keybind {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-weight: 400;
+  text-align: left;
+}
+
+button.keybind.empty { color: var(--muted); }
+
+button.keybind.listening {
+  border-color: var(--accent);
+  color: var(--accent);
+  animation: kb-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes kb-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(30, 136, 229, 0.35); }
+  50% { box-shadow: 0 0 0 4px rgba(30, 136, 229, 0.35); }
+}
+
+.kb-hint {
+  color: var(--error);
+  font-size: 12px;
+  margin-top: 3px;
+}
+.kb-hint:empty { display: none; }
+
 /* "Microphone" row: select + compact refresh-list button */
 .mic-row {
   display: flex;
