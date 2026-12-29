@@ -1,0 +1,14 @@
+# Normalize all text files to LF (in the repo and in every working tree).
+# Keeps CRLF from creeping in via Windows/macOS checkouts or editors.
+* text=auto eol=lf
+
+# Binary files: never convert.
+*.png binary
+*.ico binary
+*.icns binary
+*.dll binary
+*.exe binary
+*.msi binary
+*.dmg binary
+*.gz binary
+*.tzf binary

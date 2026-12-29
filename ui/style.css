@@ -1,0 +1,134 @@
+/* TinyDict — settings */
+:root {
+  --bg: #fafafa;
+  --fg: #1c1c1e;
+  --muted: #6e6e73;
+  --accent: #1e88e5;
+  --border: #d2d2d7;
+  --error: #d32f2f;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1e1e1e;
+    --fg: #f5f5f7;
+    --muted: #98989d;
+    --border: #3a3a3c;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 14px;
+}
+
+main {
+  max-width: 480px;
+  margin: 0 auto;
+  padding: 20px 24px 32px;
+}
+
+h1 { font-size: 22px; margin: 0 0 2px; }
+.subtitle { color: var(--muted); margin: 0 0 18px; }
+
+fieldset {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin: 0 0 14px;
+  padding: 12px 14px;
+}
+
+legend { padding: 0 6px; font-weight: 600; }
+
+label {
+  display: block;
+  margin: 8px 0;
+}
+
+label.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+input[type="text"],
+input[type="number"],
+select {
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+input:focus, select:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 4px 0 18px;
+}
+
+button {
+  padding: 9px 22px;
+  border: none;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover { filter: brightness(1.08); }
+
+/* "Microphone" row: select + compact refresh-list button */
+.mic-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  margin-top: 4px;
+}
+.mic-row select { flex: 1; margin-top: 0; }
+#mic-refresh {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--fg);
+  font-weight: 400;
+}
+
+#save-msg { color: var(--muted); }
+
+#status {
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+  margin-bottom: 14px;
+}
+
+#status h2 { font-size: 14px; margin: 0 0 6px; color: var(--muted); }
+
+.error { color: var(--error); white-space: pre-wrap; }
+.transcript { color: var(--muted); white-space: pre-wrap; }
+.transcript:empty, .error:empty { display: none; }
+
+footer {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.5;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TinyDict — settings</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main>
+    <h1>TinyDict</h1>
+    <p class="subtitle">Voice input: speak — it gets typed</p>
+
+    <form id="settings">
+      <fieldset>
+        <legend>Trigger</legend>
+        <label>
+          Mode
+          <select id="mode">
+            <option value="doubletap">Double tap of a key</option>
+            <option value="hold">Hold a key</option>
+            <option value="combo">Key combination</option>
+          </select>
+        </label>
+        <label>
+          Double-tap key
+          <input id="doubleTapKey" type="text" placeholder="RControl" spellcheck="false" />
+        </label>
+        <label>
+          Combination (e.g. Ctrl+Alt+Space)
+          <input id="combo" type="text" placeholder="Ctrl+Alt+Space" spellcheck="false" />
+        </label>
+        <label>
+          Hold key
+          <input id="holdKey" type="text" placeholder="RControl" spellcheck="false" />
+        </label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Recognition</legend>
+        <label>
+          Language
+          <select id="language">
+            <option value="auto">Auto (detection)</option>
+            <option value="en">English</option>
+            <option value="ru">Russian</option>
+            <option value="uk">Ukrainian</option>
+          </select>
+        </label>
+        <label>
+          Max recording duration, sec (10–600)
+          <input id="maxRecordSec" type="number" min="10" max="600" step="10" />
+        </label>
+        <label>
+          Microphone
+          <span class="mic-row">
+            <select id="micDevice"></select>
+            <button type="button" id="mic-refresh" title="Refresh the microphone list">⟳</button>
+          </span>
+        </label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Text injection</legend>
+        <label>
+          Method
+          <select id="injection">
+            <option value="type">Type text (character by character)</option>
+            <option value="paste">Clipboard + Ctrl/Cmd+V</option>
+          </select>
+        </label>
+        <label class="checkbox">
+          <input id="autostart" type="checkbox" />
+          Launch at system startup
+        </label>
+      </fieldset>
+
+      <div class="actions">
+        <button type="submit" id="save">Save</button>
+        <span id="save-msg"></span>
+      </div>
+    </form>
+
+    <section id="status">
+      <h2>Status</h2>
+      <div id="state">—</div>
+      <div id="error" class="error"></div>
+      <div id="transcript" class="transcript"></div>
+    </section>
+
+    <footer>
+      TinyDict 0.1.0 · GPL-3.0-or-later<br />
+      Models: tinyasr en-ru-uk (Telegram Messenger LLC, Dmytro Karaush) — Apache-2.0;<br />
+      YODAS v3 dataset — CC BY 3.0. Recognition is offline; audio never leaves your computer.
+    </footer>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

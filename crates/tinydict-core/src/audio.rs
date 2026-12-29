@@ -1,0 +1,311 @@
+//! Microphone capture via cpal 0.18: device → native config →
+//! f32 mono buffer → (if needed) resample to 16 kHz.
+//!
+//! Plan: first try the native 16 kHz config (if supported),
+//! otherwise capture at the native rate + our own windowed-sinc resampler.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use cpal::SampleFormat;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+use crate::resample::{downmix_to_mono, resample};
+
+/// Short info about a microphone for the list in settings.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MicInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// List of input devices (name + "default" flag).
+pub fn list_input_mics() -> Vec<MicInfo> {
+    let host = cpal::default_host();
+    let default_name = host
+        .default_input_device()
+        .map(|d| device_name(&d));
+    let mut out = Vec::new();
+    if let Ok(devices) = host.input_devices() {
+        for dev in devices {
+            let name = device_name(&dev);
+            out.push(MicInfo {
+                is_default: default_name.as_deref() == Some(name.as_str()),
+                name,
+            });
+        }
+    }
+    log::info!(
+        "tinydict: list_input_mics: devices={}, default={:?}",
+        out.len(),
+        default_name
+    );
+    out
+}
+
+fn device_name(dev: &cpal::Device) -> String {
+    dev.description()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|_| dev.to_string())
+}
+
+/// Recording parameters.
+pub struct RecordParams<'a> {
+    /// "default" / None → the default device; otherwise — an exact name.
+    pub device: Option<&'a str>,
+    /// Hard limit on recording length, seconds (guard from the plan).
+    pub max_secs: u32,
+    /// External stop flag (hold-end / cancel / limit).
+    pub stop: Arc<AtomicBool>,
+}
+
+/// Record until `stop` or `max_secs`. Returns (16 kHz mono f32, native rate).
+///
+/// Device errors during recording (switching/disconnecting) are handled
+/// gracefully: we return what has already been recorded; if nothing was recorded — `Err`.
+pub fn record(params: RecordParams) -> Result<(Vec<f32>, u32), String> {
+    let host = cpal::default_host();
+    let device = pick_device(&host, params.device)?;
+
+    // Config: first native 16 kHz (if supported), otherwise default.
+    let mut chosen: Option<(u32, u16, SampleFormat)> = None; // (rate, channels, format)
+    if let Ok(configs) = device.supported_input_configs() {
+        for range in configs {
+            if let Some(cfg) = range.try_with_sample_rate(16_000) {
+                chosen = Some((16_000, cfg.channels(), cfg.sample_format()));
+                break;
+            }
+        }
+    }
+    let (native_rate, channels, format) = match chosen {
+        Some(c) => c,
+        None => {
+            let cfg = device
+                .default_input_config()
+                .map_err(|e| format!("no input config: {e}"))?;
+            (cfg.sample_rate(), cfg.channels(), cfg.sample_format())
+        }
+    };
+    log::info!(
+        "tinydict: recording: config {} Hz, {} ch., {:?} ({})",
+        native_rate,
+        channels,
+        format,
+        if chosen.is_some() {
+            "native 16 kHz"
+        } else {
+            "device default"
+        }
+    );
+
+    let stream_config = cpal::StreamConfig {
+        channels,
+        sample_rate: native_rate,
+        buffer_size: cpal::BufferSize::Default,
+    };
+
+    let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    let limit_hit = Arc::new(AtomicBool::new(false));
+    let err_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+    let max_raw_samples =
+        (params.max_secs as usize).saturating_mul(native_rate as usize) * channels as usize;
+
+    let cb_buffer = buffer.clone();
+    let cb_limit = limit_hit.clone();
+    let cb_stop = params.stop.clone();
+    let data_cb = move |data: &cpal::Data, _: &cpal::InputCallbackInfo| {
+        let Some(mono) = convert_to_mono_f32(data, channels) else {
+            return; // non-standard format — skip the buffer
+        };
+        let mut buf = cb_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        buf.extend_from_slice(&mono);
+        if buf.len() >= max_raw_samples {
+            cb_limit.store(true, Ordering::Relaxed);
+            cb_stop.store(true, Ordering::Relaxed);
+        }
+    };
+
+    let xruns = Arc::new(AtomicU32::new(0));
+    let cb_err = err_seen.clone();
+    let cb_stop = params.stop.clone();
+    let cb_xruns = xruns.clone();
+    let err_cb = move |e: cpal::Error| {
+        // Xrun = the discontinuity flag on a WASAPI buffer: a glitch, not a
+        // thread death — cpal keeps delivering buffers. We count them (logged
+        // at the end) and do not abort the recording. Other errors are fatal.
+        if matches!(e.kind(), cpal::ErrorKind::Xrun) {
+            cb_xruns.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        *cb_err.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+        cb_stop.store(true, Ordering::Relaxed);
+    };
+
+    let stream = device
+        .build_input_stream_raw(
+            stream_config,
+            format,
+            data_cb,
+            err_cb,
+            Some(Duration::from_secs(5)),
+        )
+        .map_err(|e| format!("stream build: {e}"))?;
+    stream
+        .play()
+        .map_err(|e| format!("stream play: {e}"))?;
+
+    // Wait for stop / limit / device error.
+    loop {
+        if params.stop.load(Ordering::Relaxed) || limit_hit.load(Ordering::Relaxed) {
+            break;
+        }
+        if err_seen.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    drop(stream);
+
+    let fatal = err_seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let reason = if fatal.is_some() {
+        "error"
+    } else if params.stop.load(Ordering::Relaxed) {
+        "stop"
+    } else if limit_hit.load(Ordering::Relaxed) {
+        "limit"
+    } else {
+        "unknown"
+    };
+    if let Some(e) = &fatal {
+        log::error!("tinydict: recording stream error: {e}");
+    }
+    let xrun_count = xruns.load(Ordering::Relaxed);
+    if xrun_count > 0 {
+        log::warn!(
+            "tinydict: recording: {} discontinuity buffers (xrun) — glitches do not abort the recording",
+            xrun_count
+        );
+    }
+
+    let raw = std::mem::take(&mut *buffer.lock().unwrap_or_else(|e| e.into_inner()));
+    log::info!(
+        "tinydict: record: exit ({reason}), raw_samples={}",
+        raw.len()
+    );
+    if raw.is_empty() {
+        return Err(fatal.unwrap_or_else(|| "no audio captured".to_string()));
+    }
+
+    let mono = downmix_to_mono(&raw, channels as usize);
+    let samples = if native_rate != 16_000 {
+        resample(&mono, native_rate, 16_000)
+    } else {
+        mono
+    };
+    // Fatal error + too little audio — return the cause, not
+    // "too little" (otherwise the engine shows an unexplainable error).
+    if let Some(e) = fatal {
+        if samples.len() < 16_000 / 4 {
+            return Err(format!(
+                "{e} (captured {:.2} s)",
+                samples.len() as f64 / 16_000.0
+            ));
+        }
+        log::warn!(
+            "tinydict: stream error, but captured {:.2} s — continuing",
+            samples.len() as f64 / 16_000.0
+        );
+    }
+    Ok((samples, native_rate))
+}
+
+fn pick_device(host: &cpal::Host, wanted: Option<&str>) -> Result<cpal::Device, String> {
+    let wanted = wanted.filter(|s| *s != "default" && !s.trim().is_empty());
+    if let Some(name) = wanted {
+        if let Ok(devices) = host.input_devices() {
+            for dev in devices {
+                if device_name(&dev).as_str() == name {
+                    return Ok(dev);
+                }
+            }
+        }
+        return Err(format!("microphone not found: {name}"));
+    }
+    host.default_input_device()
+        .ok_or_else(|| "no default input device".to_string())
+}
+
+/// Converts a cpal::Data buffer to f32 mono (downmix + format conversion).
+fn convert_to_mono_f32(data: &cpal::Data, channels: u16) -> Option<Vec<f32>> {
+    let ch = channels.max(1) as usize;
+    let frames = data.len() / ch;
+    let mono: Vec<f32> = match data.sample_format() {
+        SampleFormat::F32 => data.as_slice::<f32>()?[..frames * ch]
+            .chunks(ch)
+            .map(|f| f.iter().sum::<f32>() / ch as f32)
+            .collect(),
+        SampleFormat::F64 => data
+            .as_slice::<f64>()?
+            .iter()
+            .map(|&v| v as f32)
+            .collect(),
+        SampleFormat::I8 => data
+            .as_slice::<i8>()?
+            .iter()
+            .map(|&v| v as f32 / 128.0)
+            .collect(),
+        SampleFormat::I16 => data
+            .as_slice::<i16>()?
+            .iter()
+            .map(|&v| v as f32 / 32768.0)
+            .collect(),
+        SampleFormat::I32 => data
+            .as_slice::<i32>()?
+            .iter()
+            .map(|&v| v as f32 / 2147483648.0)
+            .collect(),
+        SampleFormat::I64 => data
+            .as_slice::<i64>()?
+            .iter()
+            .map(|&v| v as f32 / 9.223372e18)
+            .collect(),
+        SampleFormat::U8 => data
+            .as_slice::<u8>()?
+            .iter()
+            .map(|&v| (v as f32 - 128.0) / 128.0)
+            .collect(),
+        SampleFormat::U16 => data
+            .as_slice::<u16>()?
+            .iter()
+            .map(|&v| (v as f32 - 32768.0) / 32768.0)
+            .collect(),
+        SampleFormat::U32 => data
+            .as_slice::<u32>()?
+            .iter()
+            .map(|&v| (v as f32 - 2147483648.0) / 2147483648.0)
+            .collect(),
+        SampleFormat::U64 => data
+            .as_slice::<u64>()?
+            .iter()
+            .map(|&v| (v as f32 - 9.223372e18) / 9.223372e18)
+            .collect(),
+        _ => return None, // I24/U24/DSD — not supported
+    };
+    // Downmix for non-f32 formats (there the mono row holds all channels).
+    if ch > 1 && !matches!(data.sample_format(), SampleFormat::F32) {
+        return Some(downmix_to_mono(&mono, ch));
+    }
+    Some(mono)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_mics_does_not_panic() {
+        let _ = list_input_mics(); // the CI machine may have no devices
+    }
+}
