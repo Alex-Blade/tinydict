@@ -510,8 +510,12 @@ impl Worker {
         self.stop_stop_monitor();
         match res {
             Ok((samples, _rate)) => {
+                // Audio level diagnostics: tell apart a silent/dead input from
+                // real voice. RMS ~0 ⇒ the device delivered silence; peak near
+                // 1 with high RMS ⇒ clipping. Helps diagnose "garbage" transcripts.
+                let (rms, peak) = audio_level(&samples);
                 log::info!(
-                    "tinydict: recording done: {} samples ({:.2} s @ 16 kHz)",
+                    "tinydict: recording done: {} samples ({:.2} s @ 16 kHz), rms={rms:.4}, peak={peak:.4}",
                     samples.len(),
                     samples.len() as f64 / 16_000.0
                 );
@@ -537,6 +541,7 @@ impl Worker {
                                         .detect_language(&samples)
                                         .unwrap_or("ru"),
                                 };
+                                log::info!("tinydict: transcribing as '{lang_code}'");
                                 Ok(engine.transcribe(&samples, lang_code).to_string())
                             }
                             None => Err("ASR not initialized".to_string()),
@@ -564,6 +569,12 @@ impl Worker {
                 self.set_state(EngineState::Idle);
             }
             Ok(text) => {
+                let preview: String = text.chars().take(160).collect();
+                log::info!(
+                    "tinydict: transcript ({} chars): {}",
+                    text.chars().count(),
+                    preview
+                );
                 self.set_state(EngineState::Injecting);
                 let injection: Injection = self.cfg.injection;
                 match inject(&text, injection) {
@@ -604,4 +615,23 @@ fn recv_merged(msg_rx: &Receiver<EngineMsg>, cmd_rx: &Receiver<EngineCmd>) -> Op
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
         }
     }
+}
+
+/// Root-mean-square and peak amplitude of a mono f32 buffer (both in [-1, 1]).
+/// Diagnostics only: rms ≈ 0 means the input device delivered (near) silence.
+fn audio_level(samples: &[f32]) -> (f32, f32) {
+    if samples.is_empty() {
+        return (0.0, 0.0);
+    }
+    let mut sum = 0.0f64;
+    let mut peak = 0.0f32;
+    for &v in samples {
+        sum += (v as f64) * (v as f64);
+        let a = v.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    let rms = (sum / samples.len() as f64).sqrt() as f32;
+    (rms, peak)
 }
