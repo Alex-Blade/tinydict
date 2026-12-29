@@ -52,10 +52,10 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Models: copy the unpacked gz files into Resources (bundle.rs looks for them in the
+# Models: copy the unpacked archives into Resources (bundle.rs looks for them in the
 # app-data dir; in a .app without Tauri resources we place them alongside for compatibility).
-for gz in "$ROOT"/models/*.gz; do
-  [ -e "$gz" ] && cp "$gz" "$APP/Contents/Resources/"
+for f in "$ROOT"/models/*.gz "$ROOT"/models/*.tgz; do
+  [ -e "$f" ] && cp "$f" "$APP/Contents/Resources/"
 done
 
 echo "Done: $APP"
