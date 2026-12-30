@@ -199,7 +199,8 @@ fn main() {
             set_config,
             list_mics,
             get_status,
-            toggle
+            toggle,
+            toggle_listening
         ])
         .build(tauri::generate_context!())
         .map(|app| {
@@ -210,10 +211,12 @@ fn main() {
                 // the app is reachable again without a full restart.
                 #[cfg(target_os = "macos")]
                 if let tauri::RunEvent::Reopen { .. } = event {
-                    if let Some(tray) = handle.try_state::<TrayIcon<Wry>>() {
-                        log::info!("tinydict: reopen — recreating the tray icon");
-                        let _ = tray.set_visible(false).and_then(|_| tray.set_visible(true));
-                    }
+                    // Dock click: the NSStatusItem may have silently
+                    // vanished (#12060) while the mic was in use. Just
+                    // toggling visibility is not enough — re-apply the
+                    // last known state so the icon actually comes back.
+                    log::info!("tinydict: reopen — recreating the tray icon");
+                    recreate_tray(&handle);
                 }
             });
         });
@@ -458,20 +461,14 @@ fn status_thread(app: AppHandle, rx: mpsc::Receiver<EngineStatus>) {
 #[derive(Default)]
 struct TrayApplied(Mutex<Option<(EngineState, Option<String>)>>);
 
-fn update_tray(app: &AppHandle, st: &EngineStatus) {
+/// Pushes `st` to the native tray (icon + tooltip). The template flag
+/// is set once at build time (`.icon_as_template(false)`), so plain
+/// `set_icon` is enough — the deprecated atomic variant is what the
+/// known macOS vanishing bug (#12060) is most often reported against.
+fn apply_tray(app: &AppHandle, st: &EngineStatus) -> Result<(), tauri::Error> {
     let Some(tray) = app.try_state::<TrayIcon<Wry>>() else {
-        return;
+        return Ok(());
     };
-    let key = (st.state, st.last_error.clone());
-    {
-        let applied = app.state::<TrayApplied>();
-        if let Ok(mut guard) = applied.0.lock() {
-            if guard.as_ref() == Some(&key) {
-                return; // already displayed — do not poke the native tray
-            }
-            *guard = Some(key);
-        }
-    }
     let (icon, mut tip) = match st.state {
         EngineState::Idle => (ICON_IDLE, "TinyDict — ready".to_string()),
         EngineState::Listening => (
@@ -489,24 +486,52 @@ fn update_tray(app: &AppHandle, st: &EngineStatus) {
     if let Some(e) = &st.last_error {
         tip.push_str(&format!("  ⚠ {e}"));
     }
-    let apply = |tray: &TrayIcon<Wry>| -> Result<(), tauri::Error> {
-        if let Ok(img) = Image::from_bytes(icon) {
-            // Atomic icon + template flag: a separate set_icon_as_template
-            // call would render the icon twice and flicker.
-            tray.set_icon_with_as_template(Some(img), false)?;
-        }
-        tray.set_tooltip(Some(tip.clone()))
+    if let Ok(img) = Image::from_bytes(icon) {
+        tray.set_icon(Some(img))?;
+    }
+    tray.set_tooltip(Some(tip))
+}
+
+/// Recreate the NSStatusItem and re-apply the last known state.
+/// Recovery for #12060: the item vanishes silently (no error), most
+/// often while the wake-word listener holds the microphone, leaving
+/// the app with no way to exit Listening. Called on Dock Reopen and
+/// when an apply fails.
+fn recreate_tray(app: &AppHandle) {
+    let Some(tray) = app.try_state::<TrayIcon<Wry>>() else {
+        return;
     };
-    if let Err(e) = apply(&tray) {
-        log::warn!("tinydict: tray update: {e} — recreating the tray icon");
-        // Recovery for #12060: hiding and re-showing recreates the
-        // NSStatusItem from the last applied icon/menu/tooltip. If the
-        // first attempt failed, re-apply after the recreation.
-        if let Err(e2) = tray.set_visible(false).and_then(|_| tray.set_visible(true)) {
-            log::warn!("tinydict: tray recreate: {e2}");
-        } else if let Err(e) = apply(&tray) {
+    if let Err(e) = tray.set_visible(false).and_then(|_| tray.set_visible(true)) {
+        log::warn!("tinydict: tray recreate: {e}");
+        return;
+    }
+    let last = app
+        .state::<TinyDictState>()
+        .last_status
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(st) = last {
+        if let Err(e) = apply_tray(app, &st) {
             log::warn!("tinydict: tray update after recreate: {e}");
         }
+    }
+}
+
+fn update_tray(app: &AppHandle, st: &EngineStatus) {
+    let key = (st.state, st.last_error.clone());
+    {
+        let applied = app.state::<TrayApplied>();
+        if let Ok(mut guard) = applied.0.lock() {
+            if guard.as_ref() == Some(&key) {
+                return; // already displayed — do not poke the native tray
+            }
+            *guard = Some(key);
+        }
+    }
+    if let Err(e) = apply_tray(app, st) {
+        log::warn!("tinydict: tray update: {e} — recreating the tray icon");
+        recreate_tray(app);
     }
 }
 
@@ -540,4 +565,12 @@ fn get_status(state: State<'_, TinyDictState>) -> Option<EngineStatus> {
 #[tauri::command]
 fn toggle(state: State<'_, TinyDictState>) {
     state.engine.toggle();
+}
+
+/// Exit/enter Listening from the settings window too: the tray menu
+/// is the only other entry point, and the tray icon can vanish (#12060)
+/// exactly while Listening is active.
+#[tauri::command]
+fn toggle_listening(state: State<'_, TinyDictState>) {
+    state.engine.toggle_listening();
 }

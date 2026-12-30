@@ -68,9 +68,12 @@
       <fieldset>
         <legend>Wake word (voice activation)</legend>
         <p class="hint">
-          On-demand mode (tray menu → “Listen by voice”): the app listens
-          continuously for the activation phrase, then starts recording.
+          On-demand mode (tray menu → “Listen by voice”, or the button
+          below): the app listens continuously for the activation phrase,
+          then starts recording. The button is a fallback for when the
+          tray icon is unavailable.
         </p>
+        <button type="button" id="listen-toggle">Listen by voice</button>
         <label>
           Activation phrase
           <input id="wakePhrase" type="text" placeholder="hey dict" autocomplete="off" />

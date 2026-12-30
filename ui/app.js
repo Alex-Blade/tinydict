@@ -398,6 +398,8 @@ function renderStatus(st) {
   $("transcript").textContent = st.last_transcript
     ? `Last: ${st.last_transcript}`
     : "";
+  const btn = $("listen-toggle");
+  if (btn) btn.textContent = st.state === "Listening" ? "Stop listening" : "Listen by voice";
 }
 
 async function init() {
@@ -406,6 +408,7 @@ async function init() {
   window.__TAURI__.event.listen("engine-status", (e) => renderStatus(e.payload));
   $("settings").addEventListener("submit", save);
   $("mic-refresh").addEventListener("click", () => refreshMics(null));
+  $("listen-toggle").addEventListener("click", () => invoke("toggle_listening"));
 
   // Key-capture buttons.
   for (const btn of document.querySelectorAll(".keybind")) {
