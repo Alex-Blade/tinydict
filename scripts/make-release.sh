@@ -36,10 +36,17 @@ cp "$exe" "$REL/"
 echo "  -> TinyDict_${VERSION}_x64.exe  (Windows, self-contained)"
 
 # ---- macOS: zip each .app (no universal binary possible from a Linux host).
+# Stage a copy named TinyDict.app so the bundle extracts under the standard
+# name; the zip filename already identifies the arch.
 for arch in x86_64 aarch64; do
   app="$DIST/TinyDict_${arch}.app"
   [ -d "$app" ] || { echo "missing $app (run build-all.sh first)" >&2; exit 1; }
-  ( cd "$DIST" && zip -qry "$REL/TinyDict_${VERSION}_${arch}.zip" "TinyDict_${arch}.app" )
+  stage="$ROOT/target/macos-stage-$arch"
+  rm -rf "$stage"
+  mkdir -p "$stage"
+  cp -a "$app" "$stage/TinyDict.app"
+  ( cd "$stage" && zip -qry "$REL/TinyDict_${VERSION}_${arch}.zip" "TinyDict.app" )
+  rm -rf "$stage"
   echo "  -> TinyDict_${VERSION}_${arch}.zip  (macOS $arch)"
 done
 
