@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Tauri merges this file into the generated Info.plist of the .app
+       bundle (see Tauri docs: "macOS Application Bundle"). Without it the
+       Tauri build has no NSMicrophoneUsageDescription, so macOS never
+       shows the microphone permission prompt and CoreAudio silently
+       delivers silence: the tray and the key trigger work, but no audio
+       ever arrives and no mic indicator appears. -->
+  <key>NSMicrophoneUsageDescription</key>
+  <string>TinyDict records audio from the microphone for offline speech recognition.</string>
+  <!-- Menu-bar (tray) app only: no Dock icon, no activation policy
+       dependency. The CGEventTap/Carbon trigger and the engine run on
+       their own threads/run loops and must work while another app is
+       focused. -->
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>

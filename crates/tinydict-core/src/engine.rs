@@ -143,6 +143,10 @@ struct Worker {
     /// Current recording carries a wake-word pre-roll (its transcript starts with
     /// the activation phrase) → strip that phrase before injection.
     strip_leading_wake: bool,
+    /// The current recording runs a stop-by-voice monitor (config
+    /// `stopByVoice`, or any wake-word recording — see `start_recording`):
+    /// its transcript may end with the stop phrase → strip it.
+    stop_by_voice_active: bool,
     /// Channel for worker messages (all components send here).
     msg_tx: Sender<EngineMsg>,
     status_tx: Sender<EngineStatus>,
@@ -165,6 +169,7 @@ fn worker(opts: EngineOpts, cmd_rx: Receiver<EngineCmd>, status_tx: Sender<Engin
         record_stop: None,
         resume_listening: false,
         strip_leading_wake: false,
+        stop_by_voice_active: false,
         msg_tx: msg_tx.clone(),
         status_tx: status_tx.clone(),
         opts,
@@ -363,7 +368,7 @@ impl Worker {
         if self.strip_leading_wake {
             text = wakeword::strip_leading_phrase(&text, &self.cfg.wake_word.phrase);
         }
-        if self.cfg.wake_word.stop_by_voice {
+        if self.stop_by_voice_active {
             let stop = self.cfg.wake_word.effective_stop_phrase();
             if !stop.trim().is_empty() {
                 text = wakeword::strip_trailing_phrase(&text, &stop);
@@ -516,6 +521,7 @@ impl Worker {
         self.resume_listening = self.state == EngineState::Listening;
         // The pre-roll contains the wake phrase itself → strip it from the transcript.
         self.strip_leading_wake = wake_preroll.is_some();
+        let is_wake = self.strip_leading_wake;
         let (pre_roll, pre_roll_rate) = wake_preroll.unwrap_or((Vec::new(), 0));
         let stop = Arc::new(AtomicBool::new(false));
         self.record_stop = Some(stop.clone());
@@ -531,7 +537,15 @@ impl Worker {
         // Stop-by-voice: tap the recording stream into a monitor session.
         // Skipped for hold-to-talk: those end on key release, and an accidental
         // stop phrase while the key is still held must not cut the recording.
-        let tap = if self.cfg.wake_word.stop_by_voice && !hold {
+        // Wake-word recordings ALWAYS get a monitor (the effective stop
+        // phrase, falling back to the wake phrase): without one a wake
+        // recording has no end at all except maxRecordSec (120 s) or a
+        // hotkey press, so the user sees "nothing happens" after the wake
+        // word and no transcription ever appears.
+        let use_stop_monitor =
+            (self.cfg.wake_word.stop_by_voice || is_wake) && !hold;
+        self.stop_by_voice_active = use_stop_monitor;
+        let tap = if use_stop_monitor {
             Some(audio::ChunkBuf::new(128))
         } else {
             None
@@ -587,6 +601,7 @@ impl Worker {
 
     fn on_record_done(&mut self, res: Result<(Vec<f32>, u32), String>) {
         self.record_stop = None;
+        self.stop_by_voice_active = false;
         self.stop_stop_monitor();
         match res {
             Ok((samples, _rate)) => {
@@ -602,6 +617,25 @@ impl Worker {
                 let min_samples = 16_000 / 4; // >= 250 ms
                 if samples.len() < min_samples {
                     self.last_error = Some("too little audio recorded".into());
+                    self.end_record_flow();
+                    return;
+                }
+                if rms < 1e-4 {
+                    // A stream that "works" but delivers only zeros is the
+                    // signature of a denied microphone (macOS TCC: no
+                    // NSMicrophoneUsageDescription / permission revoked).
+                    // ASR on silence returns an empty transcript and the
+                    // flow would end silently — surface it instead.
+                    log::error!(
+                        "tinydict: recording is pure silence (rms={rms:.6}) — \
+                         microphone permission denied? Grant TinyDict access \
+                         in System Settings → Privacy & Security → Microphone"
+                    );
+                    self.last_error = Some(
+                        "microphone delivered silence — grant microphone access \
+                         in System Settings (Privacy & Security → Microphone)"
+                            .into(),
+                    );
                     self.end_record_flow();
                     return;
                 }
