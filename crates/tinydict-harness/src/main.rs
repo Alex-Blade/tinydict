@@ -493,6 +493,11 @@ fn cmd_wakeword(args: &[String]) -> Result<(), String> {
     let chunk = 4000; // 250 ms @ 16 kHz
     let chunk_secs = 0.25;
     let mut hits: Vec<(f64, &'static str)> = Vec::new();
+    // First detection per kind only: a live `Partial` match is followed by the
+    // end-of-turn `Commit` of the same utterance, which would otherwise report
+    // the phrase a second time. Production stops the listener on the first hit.
+    let mut wake_detected = false;
+    let mut stop_detected = false;
     let mut last_commit_words: Vec<String> = Vec::new();
     let feed_start = std::time::Instant::now();
     let mut decode_wall = 0.0f64;
@@ -517,14 +522,18 @@ fn cmd_wakeword(args: &[String]) -> Result<(), String> {
                         ci,
                         texts
                     );
-                    if matcher.feed(&words) {
+                    if !wake_detected && matcher.feed(&words) {
                         hits.push(((ci as f64 + 1.0) * chunk_secs, "WAKE"));
+                        wake_detected = true;
                         matcher.reset();
                     }
-                    if let Some(sm) = stop_matcher.as_mut() {
-                        if sm.feed(&words) {
-                            hits.push(((ci as f64 + 1.0) * chunk_secs, "STOP"));
-                            sm.reset();
+                    if !stop_detected {
+                        if let Some(sm) = stop_matcher.as_mut() {
+                            if sm.feed(&words) {
+                                hits.push(((ci as f64 + 1.0) * chunk_secs, "STOP"));
+                                stop_detected = true;
+                                sm.reset();
+                            }
                         }
                     }
                     last_commit_words = texts;
@@ -540,6 +549,22 @@ fn cmd_wakeword(args: &[String]) -> Result<(), String> {
                         let ow: Vec<&str> = open.iter().map(|w| w.text.as_str()).collect();
                         let tw: Vec<&str> = tail.iter().map(|w| w.text.as_str()).collect();
                         println!("[partial open={ow:?} tail={tw:?}]");
+                    }
+                    // Live hypothesis — immediate detection, exactly like the
+                    // production listener / stop monitor (not only at Commit).
+                    if !wake_detected && matcher.feed_hypothesis(&open, &tail) {
+                        hits.push(((ci as f64 + 1.0) * chunk_secs, "WAKE"));
+                        wake_detected = true;
+                        matcher.reset();
+                    }
+                    if !stop_detected {
+                        if let Some(sm) = stop_matcher.as_mut() {
+                            if sm.feed_hypothesis(&open, &tail) {
+                                hits.push(((ci as f64 + 1.0) * chunk_secs, "STOP"));
+                                stop_detected = true;
+                                sm.reset();
+                            }
+                        }
                     }
                 }
                 _ => {}
