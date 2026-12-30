@@ -140,6 +140,9 @@ struct Worker {
     /// pressed during listening) → resume listening when its flow finishes,
     /// instead of dropping back to Idle.
     resume_listening: bool,
+    /// Current recording carries a wake-word pre-roll (its transcript starts with
+    /// the activation phrase) → strip that phrase before injection.
+    strip_leading_wake: bool,
     /// Channel for worker messages (all components send here).
     msg_tx: Sender<EngineMsg>,
     status_tx: Sender<EngineStatus>,
@@ -161,6 +164,7 @@ fn worker(opts: EngineOpts, cmd_rx: Receiver<EngineCmd>, status_tx: Sender<Engin
         stop_monitor: None,
         record_stop: None,
         resume_listening: false,
+        strip_leading_wake: false,
         msg_tx: msg_tx.clone(),
         status_tx: status_tx.clone(),
         opts,
@@ -349,18 +353,23 @@ impl Worker {
         }
     }
 
-    /// Strip a trailing stop word from the transcript before injection. The stop
-    /// word ended the recording, so it is a command rather than content. Applied
-    /// only when stop-by-voice is enabled and a stop phrase is configured.
+    /// Clean the transcript before injection:
+    /// - a wake-word recording carries a pre-roll whose transcript starts with the
+    ///   activation phrase → strip it (the phrase is the command, not content);
+    /// - a recording ended by the stop word carries that word at the end → strip
+    ///   it (only when stop-by-voice is enabled and a stop phrase is set).
     fn transcript_for_injection(&self, text: &str) -> String {
-        if !self.cfg.wake_word.stop_by_voice {
-            return text.to_string();
+        let mut text = text.to_string();
+        if self.strip_leading_wake {
+            text = wakeword::strip_leading_phrase(&text, &self.cfg.wake_word.phrase);
         }
-        let stop = self.cfg.wake_word.effective_stop_phrase();
-        if stop.trim().is_empty() {
-            return text.to_string();
+        if self.cfg.wake_word.stop_by_voice {
+            let stop = self.cfg.wake_word.effective_stop_phrase();
+            if !stop.trim().is_empty() {
+                text = wakeword::strip_trailing_phrase(&text, &stop);
+            }
         }
-        wakeword::strip_trailing_phrase(text, &stop)
+        text
     }
 
     fn stop_listener(&mut self) {
@@ -380,13 +389,18 @@ impl Worker {
 
     fn on_listener_event(&mut self, ev: ListenerEvent) {
         match ev {
-            ListenerEvent::Wake => {
+            ListenerEvent::Wake { preroll, rate } => {
                 if self.state != EngineState::Listening {
                     return; // toggled off meanwhile
                 }
-                log::info!("tinydict: wake word detected — starting recording");
+                log::info!(
+                    "tinydict: wake word detected — starting recording (pre-roll {:.2} s)",
+                    preroll.len() as f64 / rate.max(1) as f64
+                );
                 self.stop_listener();
-                self.start_recording();
+                // Hand the listener's recent audio to the recording so words
+                // spoken right after the phrase are not lost.
+                self.start_recording(Some((preroll, rate)));
             }
             ListenerEvent::Failed(e) => {
                 self.last_error = Some(format!("wake listener: {e}"));
@@ -426,21 +440,21 @@ impl Worker {
         match ev {
             // Toggle mode (plan, M2): first press — start, second — stop.
             TriggerEvent::DoubleTap | TriggerEvent::Combo => match self.state {
-                EngineState::Idle => self.start_recording(),
+                EngineState::Idle => self.start_recording(None),
                 // Hotkey during listening — hand the mic over to recording.
                 EngineState::Listening => {
                     self.stop_listener();
-                    self.start_recording();
+                    self.start_recording(None);
                 }
                 EngineState::Recording => self.stop_recording(),
                 _ => {} // Processing/Injecting — ignored silently.
             },
             TriggerEvent::HoldStart => {
                 match self.state {
-                    EngineState::Idle => self.start_recording(),
+                    EngineState::Idle => self.start_recording(None),
                     EngineState::Listening => {
                         self.stop_listener();
-                        self.start_recording();
+                        self.start_recording(None);
                     }
                     // In Recording/Processing/Injecting — ignored silently.
                     _ => {}
@@ -456,11 +470,11 @@ impl Worker {
 
     fn on_toggle(&mut self) {
         match self.state {
-            EngineState::Idle => self.start_recording(),
+            EngineState::Idle => self.start_recording(None),
             EngineState::Listening => {
                 // Manual toggle during listening — hand the mic to recording.
                 self.stop_listener();
-                self.start_recording();
+                self.start_recording(None);
             }
             EngineState::Recording => self.stop_recording(),
             _ => {}
@@ -483,7 +497,11 @@ impl Worker {
         }
     }
 
-    fn start_recording(&mut self) {
+    /// Start a recording. `wake_preroll` is `Some` when the recording was
+    /// triggered by the wake word: it carries the listener's recent audio (the
+    /// words spoken right after the phrase) to prepend, and flags the transcript
+    /// for leading-phrase stripping. Manual/hotkey recordings pass `None`.
+    fn start_recording(&mut self, wake_preroll: Option<(Vec<f32>, u32)>) {
         if self.asr.is_none() {
             self.last_error = Some("models not loaded — recording unavailable".into());
             self.set_state(self.state); // resend the error into the status
@@ -492,6 +510,9 @@ impl Worker {
         // Started from Listening (wake word / hotkey during listening)? Resume
         // listening when this recording's flow finishes (end_record_flow).
         self.resume_listening = self.state == EngineState::Listening;
+        // The pre-roll contains the wake phrase itself → strip it from the transcript.
+        self.strip_leading_wake = wake_preroll.is_some();
+        let (pre_roll, pre_roll_rate) = wake_preroll.unwrap_or((Vec::new(), 0));
         let stop = Arc::new(AtomicBool::new(false));
         self.record_stop = Some(stop.clone());
         let device = if self.cfg.mic_device.trim().is_empty() {
@@ -520,6 +541,8 @@ impl Worker {
                     max_secs,
                     stop,
                     tap: tap_for_record,
+                    pre_roll,
+                    pre_roll_rate,
                 });
                 let _ = tx.send(EngineMsg::RecordDone(res));
             })

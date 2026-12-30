@@ -90,6 +90,14 @@ pub struct RecordParams<'a> {
     /// here (best effort — the audio callback never blocks; over-capacity
     /// drops the oldest chunk). Used by the wake-word stop monitor.
     pub tap: Option<Arc<ChunkBuf>>,
+    /// Raw mono audio (at `pre_roll_rate`) captured by the wake listener just
+    /// before the phrase fired. Prepending it keeps the words spoken right after
+    /// the phrase (which the listener session would otherwise swallow) in the
+    /// recording. Empty for manual/hotkey recordings.
+    pub pre_roll: Vec<f32>,
+    /// Sample rate of `pre_roll` (resampled to the recording's native rate if
+    /// it differs). Ignored when `pre_roll` is empty.
+    pub pre_roll_rate: u32,
 }
 
 /// One captured chunk for the tap: mono samples at the native device rate.
@@ -184,6 +192,23 @@ pub fn record(params: RecordParams) -> Result<(Vec<f32>, u32), String> {
     };
 
     let buffer: Arc<Mutex<Vec<f32>>> = Arc::new(Mutex::new(Vec::new()));
+    // Prepend the wake listener's pre-roll (the words spoken right after the
+    // phrase). Done before the stream plays, so live capture appends after it.
+    if !params.pre_roll.is_empty() {
+        let pre = if params.pre_roll_rate != 0 && params.pre_roll_rate != native_rate {
+            resample(&params.pre_roll, params.pre_roll_rate, native_rate)
+        } else {
+            params.pre_roll.clone()
+        };
+        buffer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(&pre);
+        log::info!(
+            "tinydict: recording: pre-pended {:.2} s of wake pre-roll",
+            pre.len() as f64 / native_rate.max(1) as f64
+        );
+    }
     let limit_hit = Arc::new(AtomicBool::new(false));
     let err_seen: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 

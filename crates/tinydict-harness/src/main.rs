@@ -94,6 +94,8 @@ fn cmd_record(args: &[String]) -> Result<(), String> {
         max_secs: 600,
         stop,
         tap: None,
+        pre_roll: Vec::new(),
+        pre_roll_rate: 0,
     })?;
     println!("captured {} samples @ {rate} Hz → resampled to 16k", samples.len());
     wav::write_wav(&out, &samples, 16_000)?;
@@ -689,7 +691,7 @@ fn cmd_wakeword_live(args: &[String]) -> Result<(), String> {
             espeak_data_dir: dir,
         },
         move |ev| match ev {
-            wakeword::ListenerEvent::Wake => {
+            wakeword::ListenerEvent::Wake { .. } => {
                 println!("[wake] phrase detected!");
                 woke2.store(true, std::sync::atomic::Ordering::Relaxed);
             }

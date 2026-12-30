@@ -79,6 +79,44 @@ pub fn strip_trailing_phrase(text: &str, phrase: &str) -> String {
     }
 }
 
+/// Strip a leading `phrase` from recognised text.
+///
+/// The wake listener hands its recent audio (a pre-roll) to the recording so the
+/// words spoken right after the activation phrase are not lost while the capture
+/// stream starts up. That pre-roll also contains the phrase itself, so the
+/// transcript begins with it; this removes it — plus any stray tokens produced by
+/// the silence before the phrase. The phrase is matched fuzzily (ASR slips) within
+/// the first few tokens. Returns `text` unchanged when the phrase is not found
+/// near the start, or when the phrase is empty.
+pub fn strip_leading_phrase(text: &str, phrase: &str) -> String {
+    let phrase_words = normalize_phrase(phrase);
+    if phrase_words.is_empty() {
+        return text.to_string();
+    }
+    let n = phrase_words.len();
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.len() < n {
+        return text.to_string();
+    }
+    // The phrase sits at the start; allow a few stray tokens (silence
+    // hallucinations) before it, but never search the whole text — a phrase
+    // deeper in is content the speaker dictated, not the activation.
+    let max_start = tokens.len().saturating_sub(n).min(3);
+    for start in 0..=max_start {
+        let mut all = true;
+        for (i, tw) in tokens[start..start + n].iter().enumerate() {
+            if !words_close_text(&normalize_word(tw), &phrase_words[i]) {
+                all = false;
+                break;
+            }
+        }
+        if all {
+            return tokens[start + n..].join(" ").trim().to_string();
+        }
+    }
+    text.to_string()
+}
+
 /// Map a character to its base letter (common Latin diacritics); unknown
 /// characters pass through unchanged.
 fn fold_char(ch: char) -> char {
@@ -502,7 +540,12 @@ fn make_session<'a>(
 #[derive(Debug)]
 pub enum ListenerEvent {
     /// The wake phrase was recognized.
-    Wake,
+    ///
+    /// `preroll` is the listener's recent raw audio (at `rate`, mono): the words
+    /// spoken right after the phrase, which the recording would otherwise miss
+    /// while its capture stream starts up. The engine prepends it to the
+    /// recording (and strips the phrase itself from the transcript).
+    Wake { preroll: Vec<f32>, rate: u32 },
     /// Fatal listener error (the listener stopped itself).
     Failed(String),
 }
@@ -639,6 +682,12 @@ where
 
     let target_raw = (native_rate as usize / 4).max(1600); // ~250 ms batches
     let mut raw_acc: Vec<f32> = Vec::with_capacity(target_raw * 2);
+    // Rolling pre-roll: the last ~1.5 s of raw audio. Recognition lags the
+    // microphone, so by the time the phrase is detected the speaker has often
+    // already started the next words; handing this buffer to the recording keeps
+    // them instead of letting the listener session swallow them.
+    let max_preroll = ((native_rate as f32) * 1.5) as usize;
+    let mut preroll: Vec<f32> = Vec::with_capacity(max_preroll + target_raw * 2);
 
     while !stop.load(Ordering::Relaxed) {
         let chunks = buf.drain();
@@ -647,7 +696,12 @@ where
             continue;
         }
         for c in chunks {
+            preroll.extend_from_slice(&c.samples);
             raw_acc.extend_from_slice(&c.samples);
+        }
+        if preroll.len() > max_preroll {
+            let excess = preroll.len() - max_preroll;
+            preroll.drain(..excess);
         }
         if raw_acc.len() >= target_raw {
             let out = resampler.push(&raw_acc);
@@ -655,7 +709,20 @@ where
             if match_commit(&mut session, &mut matcher, &out) {
                 log::info!("tinydict: wake phrase matched");
                 matcher.reset();
-                on_event(ListenerEvent::Wake);
+                // Recognition took some ms; the audio callback kept filling the
+                // buffer meanwhile. Drain those last chunks into the pre-roll so
+                // it really ends at the detection moment, not before it.
+                for c in buf.drain() {
+                    preroll.extend_from_slice(&c.samples);
+                }
+                if preroll.len() > max_preroll {
+                    let excess = preroll.len() - max_preroll;
+                    preroll.drain(..excess);
+                }
+                on_event(ListenerEvent::Wake {
+                    preroll,
+                    rate: native_rate,
+                });
                 return Ok(()); // engine will stop the listener
             }
         }
@@ -841,6 +908,29 @@ mod tests {
         assert_eq!(strip_trailing_phrase("стоп", "стоп"), "");
         // empty phrase → unchanged
         assert_eq!(strip_trailing_phrase("привет стоп", ""), "привет стоп");
+    }
+
+    #[test]
+    fn strip_leading_wake_phrase() {
+        // phrase at the very start
+        assert_eq!(strip_leading_phrase("газ газ вот текст", "газ газ"), "вот текст");
+        // case/punctuation-insensitive
+        assert_eq!(strip_leading_phrase("GAZ, GAZ! hello", "gaz gaz"), "hello");
+        // a few stray tokens (silence hallucinations) before the phrase
+        assert_eq!(strip_leading_phrase("э э газ газ текст", "газ газ"), "текст");
+        // phrase deeper in the text is dictated content, not the activation
+        assert_eq!(
+            strip_leading_phrase("текст текст текст текст газ газ", "газ газ"),
+            "текст текст текст текст газ газ"
+        );
+        // no phrase → unchanged
+        assert_eq!(strip_leading_phrase("привет мир", "газ газ"), "привет мир");
+        // only the phrase → empty
+        assert_eq!(strip_leading_phrase("газ газ", "газ газ"), "");
+        // empty phrase → unchanged
+        assert_eq!(strip_leading_phrase("газ газ текст", ""), "газ газ текст");
+        // one-edit ASR slip still strips (fuzzy text match)
+        assert_eq!(strip_leading_phrase("газ гаэ текст", "газ газ"), "текст");
     }
 
     #[test]
