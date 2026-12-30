@@ -19,6 +19,14 @@ tinyasr = "0.1.0"
 espeak-ng = "0.4"
 tar = "0.4"
 
+[features]
+# Embed the model bundle (models/*.gz + espeak-data.tgz) into the binary via
+# include_bytes!, so the app runs as a single self-contained file with no
+# external resources. Enabled for release builds that must ship as one file
+# (see scripts/build-all.sh); off by default so dev builds neither need the
+# models at compile time nor bloat the debug binary.
+embedded-models = []
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Foundation",

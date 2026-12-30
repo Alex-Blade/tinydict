@@ -23,6 +23,33 @@ const ESPEAK_DATA: &str = "espeak-data.tgz";
 /// Marker file inside the unpacked espeak data.
 const ESPEAK_MARKER: &str = "phondata";
 
+/// Raw bytes of an embedded resource (the `models/*.gz` files + espeak data).
+///
+/// With the `embedded-models` feature the release binary carries the whole
+/// model bundle, so the app is a single self-contained file and needs nothing
+/// beside it. Without the feature (dev builds) this returns `None` and the
+/// callers fall back to reading the resource from `resource_dir`.
+///
+/// Note: `include_bytes!` requires the files to exist at compile time, which is
+/// why the feature is off by default (models are gitignored / fetched on demand).
+#[cfg(feature = "embedded-models")]
+fn embedded_resource(name: &str) -> Option<&'static [u8]> {
+    let bytes: &[u8] = match name {
+        "en-ru-uk.tzf.gz" => include_bytes!("../../../models/en-ru-uk.tzf.gz"),
+        "silero_vad.onnx.gz" => include_bytes!("../../../models/silero_vad.onnx.gz"),
+        "tinylid.bin.gz" => include_bytes!("../../../models/tinylid.bin.gz"),
+        "tinypar.tpar.gz" => include_bytes!("../../../models/tinypar.tpar.gz"),
+        "espeak-data.tgz" => include_bytes!("../../../models/espeak-data.tgz"),
+        _ => return None,
+    };
+    Some(bytes)
+}
+
+#[cfg(not(feature = "embedded-models"))]
+fn embedded_resource(_name: &str) -> Option<&'static [u8]> {
+    None
+}
+
 /// Paths of the unpacked models in the app-data dir.
 pub struct ModelPaths {
     pub asr: PathBuf,
@@ -67,10 +94,16 @@ pub fn ensure_models(resource_dir: &Path, app_data: &Path) -> Result<ModelPaths,
         if out_path.exists() && std::fs::metadata(&out_path).map(|m| m.len() > 0).unwrap_or(false) {
             continue;
         }
-        let gz_path = resource_dir.join(gz_name);
-        let mut file = std::fs::File::open(&gz_path)
-            .map_err(|e| format!("model resource {}: {e}", gz_path.display()))?;
-        let mut decoder = GzDecoder::new(&mut file);
+        // Embedded bytes win (self-contained release binary); otherwise read the
+        // resource from disk (dev builds / externally bundled resources).
+        let gz_bytes = match embedded_resource(gz_name) {
+            Some(b) => std::borrow::Cow::Borrowed(b),
+            None => std::borrow::Cow::Owned(
+                std::fs::read(resource_dir.join(gz_name))
+                    .map_err(|e| format!("model resource {gz_name}: {e}"))?,
+            ),
+        };
+        let mut decoder = GzDecoder::new(gz_bytes.as_ref());
         let mut buf = Vec::new();
         decoder
             .read_to_end(&mut buf)
@@ -99,10 +132,14 @@ pub fn ensure_espeak_data(resource_dir: &Path, app_data: &Path) -> Result<PathBu
         return Ok(out_dir);
     }
 
-    let gz_path = resource_dir.join(ESPEAK_DATA);
-    let mut file = std::fs::File::open(&gz_path)
-        .map_err(|e| format!("espeak data resource {}: {e}", gz_path.display()))?;
-    let mut decoder = GzDecoder::new(&mut file);
+    let tgz_bytes = match embedded_resource(ESPEAK_DATA) {
+        Some(b) => std::borrow::Cow::Borrowed(b),
+        None => std::borrow::Cow::Owned(
+            std::fs::read(resource_dir.join(ESPEAK_DATA))
+                .map_err(|e| format!("espeak data resource {ESPEAK_DATA}: {e}"))?,
+        ),
+    };
+    let mut decoder = GzDecoder::new(tgz_bytes.as_ref());
     let mut archive = Vec::new();
     decoder
         .read_to_end(&mut archive)
@@ -158,6 +195,28 @@ pub fn ensure_espeak_data(resource_dir: &Path, app_data: &Path) -> Result<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sanity check for the self-contained build: every resource must be
+    /// embedded and non-trivial. Only compiled with the feature on; run via
+    /// `cargo test -p tinydict-core --features embedded-models -- --ignored`.
+    /// (The other bundle tests exercise the resource_dir path with the feature
+    /// off, which is the default `cargo test` configuration.)
+    #[cfg(feature = "embedded-models")]
+    #[test]
+    #[ignore]
+    fn embedded_resources_present() {
+        let names = [
+            "en-ru-uk.tzf.gz",
+            "silero_vad.onnx.gz",
+            "tinylid.bin.gz",
+            "tinypar.tpar.gz",
+            "espeak-data.tgz",
+        ];
+        for name in names {
+            let b = embedded_resource(name).unwrap_or_else(|| panic!("{name} not embedded"));
+            assert!(b.len() > 1024, "{name} embedded but too small: {} bytes", b.len());
+        }
+    }
 
     #[test]
     fn ensure_models_gunzips() {
