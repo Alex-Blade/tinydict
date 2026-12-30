@@ -7,8 +7,10 @@
 //! - **Accessibility**: `AXIsProcessTrustedWithOptions` with the prompt
 //!   option shows the system alert (async, return value unaffected).
 //!   Needed for text injection (synthesized keystrokes).
-//! - **Input Monitoring**: `IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)`
-//!   prompts / re-checks the toggle that gates `CGEventTapCreate`.
+//! - **Input Monitoring**: `CGRequestListenEventAccess` (CoreGraphics) is
+//!   the API that gates a session event tap. Without it the tap is still
+//!   created but events are delivered only while the app is frontmost —
+//!   the classic "hotkey works only in TinyDict itself" symptom.
 //!
 //! All three are requested once, from the engine worker thread, before
 //! the trigger is installed. Denials are logged (the trigger already
@@ -53,17 +55,16 @@ mod macos {
     }
 
     // ------------------------------------------------------------------
-    // IOKit: Input Monitoring (IOHIDRequestAccess / IOHIDCheckAccess)
+    // CoreGraphics: Input Monitoring for event taps (macOS 10.15+)
     // ------------------------------------------------------------------
-    #[link(name = "IOKit", kind = "framework")]
+    #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
-        fn IOHIDCheckAccess(request_type: u32) -> u32;
-        fn IOHIDRequestAccess(request_type: u32) -> bool;
+        /// Returns true if listen-event access is already granted.
+        fn CGPreflightListenEventAccess() -> bool;
+        /// Shows the system Input Monitoring prompt (once per decision);
+        /// returns true if access is granted afterwards.
+        fn CGRequestListenEventAccess() -> bool;
     }
-    const K_IOHID_REQUEST_TYPE_LISTEN_EVENT: u32 = 1;
-    const K_IOHID_ACCESS_TYPE_GRANTED: u32 = 0;
-    const K_IOHID_ACCESS_TYPE_DENIED: u32 = 1;
-    const K_IOHID_ACCESS_TYPE_UNKNOWN: u32 = 2;
 
     fn request_accessibility() {
         unsafe {
@@ -107,35 +108,20 @@ mod macos {
     }
 
     fn request_input_monitoring() {
-        let before = unsafe { IOHIDCheckAccess(K_IOHID_REQUEST_TYPE_LISTEN_EVENT) };
-        // IOHIDRequestAccess prompts when the status is undecided and
-        // returns immediately when it is already determined.
-        let granted = unsafe { IOHIDRequestAccess(K_IOHID_REQUEST_TYPE_LISTEN_EVENT) };
-        match before {
-            K_IOHID_ACCESS_TYPE_GRANTED => {
-                log::info!("tinydict: permissions: Input Monitoring granted");
-            }
-            K_IOHID_ACCESS_TYPE_DENIED => {
-                log::warn!(
-                    "tinydict: permissions: Input Monitoring denied — enable \
-                     TinyDict in System Settings → Privacy & Security → \
-                     Input Monitoring (the trigger retries every 2 s)"
-                );
-            }
-            K_IOHID_ACCESS_TYPE_UNKNOWN => {
-                if granted {
-                    log::info!("tinydict: permissions: Input Monitoring granted");
-                } else {
-                    log::warn!(
-                        "tinydict: permissions: Input Monitoring request not \
-                         granted — enable TinyDict in System Settings → \
-                         Privacy & Security → Input Monitoring"
-                    );
-                }
-            }
-            _ => log::warn!(
-                "tinydict: permissions: Input Monitoring status={before} (granted={granted})"
-            ),
+        if unsafe { CGPreflightListenEventAccess() } {
+            log::info!("tinydict: permissions: Input Monitoring granted");
+            return;
+        }
+        // Prompt when undecided; returns immediately once decided.
+        let granted = unsafe { CGRequestListenEventAccess() };
+        if granted {
+            log::info!("tinydict: permissions: Input Monitoring granted");
+        } else {
+            log::warn!(
+                "tinydict: permissions: Input Monitoring not granted — enable \
+                 TinyDict in System Settings → Privacy & Security → Input \
+                 Monitoring (the trigger retries every 2 s)"
+            );
         }
     }
 

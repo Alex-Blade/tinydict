@@ -36,6 +36,10 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: *mut c_void, enable: bool);
     fn CGEventGetIntegerValueField(event: *mut c_void, field: i64) -> i64;
     fn CGEventGetFlags(event: *mut c_void) -> u64;
+    /// True if Input Monitoring is granted. Without it `CGEventTapCreate`
+    /// still returns a tap, but it only delivers events while this app is
+    /// frontmost — so the trigger must not be created yet.
+    fn CGPreflightListenEventAccess() -> bool;
 }
 
 type CGEventTapCallBack =
@@ -420,13 +424,12 @@ impl TriggerInner for MacosTrigger {
 
         // CGEventTap for double-tap / hold (combo mode does not create a tap).
         //
-        // CGEventTapCreate returns NULL while Accessibility / Input
-        // Monitoring is not granted, and macOS cannot grant it from the
-        // app — the user has to toggle it in System Settings. But the
-        // previous code gave up permanently: it fell through to the park
-        // loop below and the trigger never fired, even after the grant,
-        // until an app restart. Retry every 2 s while alive so a grant
-        // takes effect without a restart (and log the failure once).
+        // Input Monitoring gates the tap, but `CGEventTapCreate` does NOT
+        // return NULL without it: the tap is created and only delivers
+        // events while this app is frontmost. So gate creation on
+        // `CGPreflightListenEventAccess` and retry every 2 s while alive,
+        // so a grant in System Settings takes effect without a restart
+        // (and log the failure once).
         if !matches!(self.spec, TriggerSpec::Combo(_)) {
             let mask: u64 = if flags_based {
                 1u64 << CG_EVENT_TYPE_FLAGS_CHANGED
@@ -440,6 +443,20 @@ impl TriggerInner for MacosTrigger {
             let mut port: *mut c_void = std::ptr::null_mut();
             let mut reported_failure = false;
             while self.stop.is_alive() {
+                if !unsafe { CGPreflightListenEventAccess() } {
+                    if !reported_failure {
+                        reported_failure = true;
+                        log::error!(
+                            "tinydict: Input Monitoring not granted — the \
+                             key trigger only works while TinyDict is \
+                             frontmost until granted. Enable TinyDict in \
+                             System Settings → Privacy & Security → Input \
+                             Monitoring; retrying every 2 s"
+                        );
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_secs(2));
+                    continue;
+                }
                 port = unsafe {
                     CGEventTapCreate(
                         K_CF_SESSION_EVENT_TAP,
