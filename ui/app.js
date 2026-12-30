@@ -344,6 +344,10 @@ async function loadConfig() {
   $("wakeStopPhrase").value = ww.stopPhrase || "";
   $("wakeStopByVoice").checked = !!ww.stopByVoice;
   $("wakePhonetic").checked = ww.phonetic !== false;
+  const disabledLangs = Array.isArray(ww.disabledLangs) ? ww.disabledLangs : [];
+  $("langEn").checked = !disabledLangs.includes("en");
+  $("langRu").checked = !disabledLangs.includes("ru");
+  $("langUk").checked = !disabledLangs.includes("uk");
 
   await refreshMics(cfg.micDevice || "default");
 }
@@ -367,6 +371,9 @@ function collectConfig() {
       stopPhrase: $("wakeStopPhrase").value.trim(),
       stopByVoice: $("wakeStopByVoice").checked,
       phonetic: $("wakePhonetic").checked,
+      disabledLangs: ["en", "ru", "uk"].filter(
+        (l) => !$(l === "en" ? "langEn" : l === "ru" ? "langRu" : "langUk").checked
+      ),
     },
   };
 }

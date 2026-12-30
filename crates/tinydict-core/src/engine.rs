@@ -136,6 +136,10 @@ struct Worker {
     stop_monitor: Option<wakeword::StopMonitor>,
     /// Stop flag for the current recording (hold-end / stop / cancel / limit).
     record_stop: Option<Arc<AtomicBool>>,
+    /// Recording was started from the Listening state (wake word or a hotkey
+    /// pressed during listening) → resume listening when its flow finishes,
+    /// instead of dropping back to Idle.
+    resume_listening: bool,
     /// Channel for worker messages (all components send here).
     msg_tx: Sender<EngineMsg>,
     status_tx: Sender<EngineStatus>,
@@ -156,6 +160,7 @@ fn worker(opts: EngineOpts, cmd_rx: Receiver<EngineCmd>, status_tx: Sender<Engin
         listener: None,
         stop_monitor: None,
         record_stop: None,
+        resume_listening: false,
         msg_tx: msg_tx.clone(),
         status_tx: status_tx.clone(),
         opts,
@@ -252,11 +257,26 @@ impl Worker {
     /// Listener/monitor session languages: the config override, otherwise
     /// estimated from the phrase's script (see [`wakeword::estimate_langs`]).
     fn listener_langs_for(&self, phrase: &str) -> Vec<String> {
-        let all: Vec<String> = self
+        let model_langs: Vec<String> = self
             .asr
             .as_ref()
             .map(|a| a.languages())
             .unwrap_or_else(|| vec!["en".to_string()]);
+        // Drop user-disabled languages (CPU optimisation); never end up with an
+        // empty set — if everything is disabled, fall back to all model languages.
+        let disabled = &self.cfg.wake_word.disabled_langs;
+        let all: Vec<String> = {
+            let filtered: Vec<String> = model_langs
+                .iter()
+                .filter(|l| !disabled.iter().any(|d| d == *l))
+                .cloned()
+                .collect();
+            if filtered.is_empty() {
+                model_langs
+            } else {
+                filtered
+            }
+        };
         let override_lang = self.cfg.wake_word.lang.trim();
         if !override_lang.is_empty() {
             let lang = override_lang.to_string();
@@ -271,48 +291,61 @@ impl Worker {
         match self.state {
             EngineState::Listening => {
                 self.stop_listener();
+                self.resume_listening = false; // user turned listening off explicitly
                 self.set_state(EngineState::Idle);
                 log::info!("tinydict: listening mode off");
             }
-            EngineState::Idle => {
-                if self.asr.is_none() {
-                    self.last_error = Some("models not loaded — listening unavailable".into());
-                    self.set_state(self.state); // resend the error into the status
-                    return;
-                }
-                let phrase = self.cfg.wake_word.phrase.trim().to_string();
-                if phrase.is_empty() {
-                    self.last_error =
-                        Some("wake phrase not set — open Settings and set it".into());
-                    self.set_state(self.state);
-                    return;
-                }
-                let Some(asr) = self.asr.clone() else {
-                    return;
-                };
-                let opts = wakeword::ListenerOpts {
-                    device: if self.cfg.mic_device.trim().is_empty() {
-                        None
-                    } else {
-                        Some(self.cfg.mic_device.clone())
-                    },
-                    langs: self.listener_langs_for(&phrase),
-                    phrase,
-                    phonetic: self.cfg.wake_word.phonetic && self.espeak_data.is_some(),
-                    espeak_data_dir: self
-                        .espeak_data
-                        .clone()
-                        .unwrap_or_else(std::env::temp_dir),
-                };
-                let tx = self.msg_tx.clone();
-                self.listener = Some(wakeword::Listener::spawn(asr, opts, move |ev| {
-                    let _ = tx.send(EngineMsg::Listener(ev));
-                }));
-                self.set_state(EngineState::Listening);
-                log::info!("tinydict: listening mode on");
-            }
+            EngineState::Idle => self.start_listening(),
             // Recording/Processing/Injecting/PreparingModels — ignore.
             _ => {}
+        }
+    }
+
+    /// Start the wake-word listener (Idle → Listening). On a precondition
+    /// failure (no models / no phrase) it reports the error and stays/goes Idle.
+    fn start_listening(&mut self) {
+        if self.asr.is_none() {
+            self.last_error = Some("models not loaded — listening unavailable".into());
+            self.set_state(EngineState::Idle);
+            return;
+        }
+        let phrase = self.cfg.wake_word.phrase.trim().to_string();
+        if phrase.is_empty() {
+            self.last_error = Some("wake phrase not set — open Settings and set it".into());
+            self.set_state(EngineState::Idle);
+            return;
+        }
+        let Some(asr) = self.asr.clone() else {
+            self.set_state(EngineState::Idle);
+            return;
+        };
+        let opts = wakeword::ListenerOpts {
+            device: if self.cfg.mic_device.trim().is_empty() {
+                None
+            } else {
+                Some(self.cfg.mic_device.clone())
+            },
+            langs: self.listener_langs_for(&phrase),
+            phrase,
+            phonetic: self.cfg.wake_word.phonetic && self.espeak_data.is_some(),
+            espeak_data_dir: self.espeak_data.clone().unwrap_or_else(std::env::temp_dir),
+        };
+        let tx = self.msg_tx.clone();
+        self.listener = Some(wakeword::Listener::spawn(asr, opts, move |ev| {
+            let _ = tx.send(EngineMsg::Listener(ev));
+        }));
+        self.set_state(EngineState::Listening);
+        log::info!("tinydict: listening mode on");
+    }
+
+    /// End of a recording flow (transcribed/errored/cancelled): go back to
+    /// Listening if the recording had been started from Listening, else Idle.
+    fn end_record_flow(&mut self) {
+        let resume = std::mem::take(&mut self.resume_listening);
+        if resume {
+            self.start_listening();
+        } else {
+            self.set_state(EngineState::Idle);
         }
     }
 
@@ -429,8 +462,9 @@ impl Worker {
     fn on_cancel(&mut self) {
         match self.state {
             EngineState::Recording => self.stop_recording(),
-            // ASR is blocking: cancel only the injection of the result.
-            EngineState::Processing => self.set_state(EngineState::Idle),
+            // ASR is blocking: cancel only the injection of the result, then end
+            // the flow (resume listening if this recording came from Listening).
+            EngineState::Processing => self.end_record_flow(),
             _ => {}
         }
     }
@@ -441,6 +475,9 @@ impl Worker {
             self.set_state(self.state); // resend the error into the status
             return;
         }
+        // Started from Listening (wake word / hotkey during listening)? Resume
+        // listening when this recording's flow finishes (end_record_flow).
+        self.resume_listening = self.state == EngineState::Listening;
         let stop = Arc::new(AtomicBool::new(false));
         self.record_stop = Some(stop.clone());
         let device = if self.cfg.mic_device.trim().is_empty() {
@@ -522,7 +559,7 @@ impl Worker {
                 let min_samples = 16_000 / 4; // >= 250 ms
                 if samples.len() < min_samples {
                     self.last_error = Some("too little audio recorded".into());
-                    self.set_state(EngineState::Idle);
+                    self.end_record_flow();
                     return;
                 }
                 self.set_state(EngineState::Processing);
@@ -553,7 +590,7 @@ impl Worker {
             Err(e) => {
                 log::error!("tinydict: recording: {e}");
                 self.last_error = Some(format!("recording: {e}"));
-                self.set_state(EngineState::Idle);
+                self.end_record_flow();
             }
         }
     }
@@ -565,8 +602,9 @@ impl Worker {
         }
         match res {
             Ok(text) if text.trim().is_empty() => {
-                // Silence / unrecognized — go to Idle silently.
-                self.set_state(EngineState::Idle);
+                // Silence / unrecognized — end the flow silently (resume listening
+                // if this recording came from Listening).
+                self.end_record_flow();
             }
             Ok(text) => {
                 let preview: String = text.chars().take(160).collect();
@@ -588,12 +626,12 @@ impl Worker {
                         self.last_error = Some(format!("injection: {e}"));
                     }
                 }
-                self.set_state(EngineState::Idle);
+                self.end_record_flow();
             }
             Err(e) => {
                 log::error!("tinydict: ASR: {e}");
                 self.last_error = Some(format!("ASR: {e}"));
-                self.set_state(EngineState::Idle);
+                self.end_record_flow();
             }
         }
     }

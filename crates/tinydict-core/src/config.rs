@@ -111,6 +111,11 @@ pub struct WakeWordConfig {
     /// Recognition language for the listening session; empty → estimated
     /// from the phrase's script (Latin → en, Cyrillic → ru+uk, mixed → all).
     pub lang: String,
+    /// Languages excluded from the listening/stop sessions (CPU optimisation):
+    /// a multi-language session runs one pass per language, so dropping one
+    /// (e.g. `"uk"`) halves the work. Empty = every model language enabled.
+    #[serde(rename = "disabledLangs", default)]
+    pub disabled_langs: Vec<String>,
 }
 
 impl Default for WakeWordConfig {
@@ -121,6 +126,7 @@ impl Default for WakeWordConfig {
             stop_by_voice: false,
             phonetic: true,
             lang: String::new(),
+            disabled_langs: Vec::new(),
         }
     }
 }
