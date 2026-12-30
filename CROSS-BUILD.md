@@ -15,6 +15,11 @@ host — Debian 12 (bookworm), all targets were built with cross-compilation, ex
 Artifacts are placed in `dist/` (in .gitignore). Models are required for the
 bundles: `bash scripts/fetch-models.sh` (~39 MB, gitignored).
 
+For a **release** — one self-contained file per platform — run
+`bash scripts/make-release.sh` after `build-all.sh`. It assembles `release/`
+(Linux AppImage · Windows exe with the models embedded · macOS `.app` zipped
+per arch). `release/` is gitignored; upload the files as release assets.
+
 > On native hosts (Windows/macOS) there are ready-made build scripts with signing:
 > `scripts/build-windows.ps1`, `scripts/build-macos.sh` — see `SIGNING.md`.
 >
@@ -66,15 +71,17 @@ Optional (for demystifying crashes): `cargo install rustfilt`.
 ```sh
 cd src-tauri
 XWIN_ARCH=x86_64 RUSTFLAGS="-C target-feature=+crt-static" \
-  cargo xwin build -p tinydict --release --target x86_64-pc-windows-msvc
-cargo tauri bundle -t x86_64-pc-windows-msvc
+  cargo xwin build -p tinydict --release --target x86_64-pc-windows-msvc \
+  --features embedded-models
+cargo tauri bundle -t x86_64-pc-windows-msvc --features embedded-models
 ```
 
 Result:
 - `target/x86_64-pc-windows-msvc/release/bundle/nsis/TinyDict_0.1.0_x64-setup.exe`
 - `target/x86_64-pc-windows-msvc/release/tinydict.exe` — **standalone**:
-  static CRT (`+crt-static`) + static `WebView2LoaderStatic.lib`,
-  no sidecar DLLs needed.
+  static CRT (`+crt-static`) + static `WebView2LoaderStatic.lib`, no sidecar
+  DLLs; with `--features embedded-models` the model bundle is compiled in as
+  well, so this single exe is the complete Windows release (nothing beside it).
 
 Notes:
 - The first `cargo-xwin` run downloads Windows SDK + CRT (cached in `~/.cargo-xwin`…
