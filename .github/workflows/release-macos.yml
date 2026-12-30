@@ -1,14 +1,18 @@
 name: Release macOS
 
-# Builds the macOS .dmg on a real Mac runner and attaches it to a release.
-# The Linux cross-build cannot create .dmg files (hdiutil is macOS-only,
-# CROSS-BUILD.md section 2), so the dmg comes from here. Run via
-# workflow_dispatch: pick the tag whose assets should receive the dmg.
+# Builds the macOS .dmg files on a real Mac runner and attaches them to a
+# release. The Linux cross-build cannot create .dmg files (hdiutil is
+# macOS-only, CROSS-BUILD.md section 2), so the dmgs come from here:
+#   - Apple Silicon: native build on the arm64 runner
+#   - Intel:         cross-build with --target x86_64-apple-darwin
+#                    (hdiutil packages whatever .app the bundler produced)
+# Run via workflow_dispatch: pick the tag whose assets should receive the
+# dmgs. Assets with the same names are replaced, so re-runs are safe.
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach the dmg to (must already exist)"
+        description: "Release tag to attach the dmgs to (must already exist)"
         required: true
         default: "v0.1.0"
 
@@ -27,6 +31,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install Tauri CLI
+        run: npm install -g "@tauri-apps/cli@^2"
+
+      - name: Add Intel (x86_64) target
+        run: rustup target add x86_64-apple-darwin
+
       - name: Fetch models
         shell: bash
         run: bash scripts/fetch-models.sh
@@ -35,27 +45,43 @@ jobs:
         shell: bash
         run: bash scripts/fetch-espeak-data.sh
 
-      - name: Tauri build
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tauri build (Apple Silicon)
+        working-directory: src-tauri
+        run: tauri build
 
-      - name: Attach dmg to the release
+      - name: Tauri build (Intel)
+        working-directory: src-tauri
+        run: tauri build --target x86_64-apple-darwin
+
+      - name: Attach dmgs to the release
         env:
           TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          dmg="$(find target -path '*bundle/dmg/*.dmg' -type f | head -1)"
-          [ -n "$dmg" ] || { echo "no .dmg found under target/" >&2; exit 1; }
           rid="$(curl -sS -f -H "Authorization: Bearer $GH_TOKEN" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
-          echo "release id: $rid — attaching: $dmg"
-          curl -sS -f -X POST \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Content-Type: application/octet-stream" \
-            --data-binary @"$dmg" \
-            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$rid/assets?name=$(basename "$dmg")" \
-            | python3 -c 'import json,sys; d=json.load(sys.stdin); print("uploaded:", d["name"], d["size"])'
+          shopt -s nullglob
+          dmgs=( target/release/bundle/dmg/*.dmg
+                 target/x86_64-apple-darwin/release/bundle/dmg/*.dmg )
+          [ "${#dmgs[@]}" -ge 2 ] || { echo "expected 2 .dmg files, found ${#dmgs[@]}: ${dmgs[*]-none}" >&2; exit 1; }
+          for dmg in "${dmgs[@]}"; do
+            name="$(basename "$dmg")"
+            old_id="$(curl -sS -f -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$rid/assets" \
+              | python3 -c "import json,sys; print(next((str(a['id']) for a in json.load(sys.stdin) if a['name']=='$name'), ''))")"
+            if [ -n "$old_id" ]; then
+              echo "replacing existing asset $name (id $old_id)"
+              curl -sS -f -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$old_id"
+            fi
+            echo "attaching: $dmg"
+            curl -sS -f -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @"$dmg" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$rid/assets?name=$name" \
+              | python3 -c 'import json,sys; d=json.load(sys.stdin); print("uploaded:", d["name"], d["size"])'
+          done
