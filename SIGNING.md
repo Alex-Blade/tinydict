@@ -1,145 +1,88 @@
-# Signing and Notarization
+# Signing and notarization
 
-What is needed to sign binaries on Windows and macOS, and how to use the
-ready-made build scripts.
+## Effect of unsigned builds
 
-## Why
-
-- **Windows SmartScreen**: an unsigned exe → "Windows protected your PC".
-  A signed certificate + accumulated reputation removes the warning.
-- **macOS Gatekeeper**: on modern macOS any downloaded software must be
-  signed with a Developer ID **and** notarized by Apple; otherwise — "cannot be opened
-  because the developer cannot be verified". Notarization is mandatory.
-
----
+- Windows SmartScreen: "Windows protected your PC". Signed certificate + reputation removes the warning.
+- macOS Gatekeeper: any downloaded software must be Developer ID-signed and notarized, else "cannot be opened because the developer cannot be verified".
 
 ## Windows
 
-### What you need
+### Requirements
 
-1. **Code signing certificate** (OV or EV from a CA: DigiCert, Certum,
-   GlobalSign, …).
-   - ⚠️ CA/Browser Forum rule (since June 2023): the key of a new code
-     certificate must reside on a FIPS 140-2/3 hardware token —
-     a **USB token** (UltraEID, eWON) or a **cloud HSM** (Azure Key Vault,
-     DigiCert Trusted Cloud). A plain `.pfx` is no longer
-     issued for new certificates.
-   - EV — USB token + fast SmartScreen reputation; OV — reputation
-     accumulates more slowly.
-   - Token-free alternative: **Azure Trusted Signing** — a cloud signing
-     service (subscription, `azure-trusted-signing-cli` CLI or a
-     signtool plugin).
-2. **signtool.exe** — a Windows SDK component (installed with VS Build Tools when
-   the Windows SDK component is selected). The script looks for it in PATH and via
-   `vswhere`.
-3. **Timestamp server** (free): `http://timestamp.digicert.com`,
-   `https://timestamp.certum.pl`, `http://timestamp.sectigo.com`.
+1. Code signing certificate (OV or EV from a CA: DigiCert, Certum, GlobalSign, …).
+   - CA/Browser Forum rule (since June 2023): new code-signing keys must be on FIPS 140-2/3 hardware — USB token (UltraEID, eWON) or cloud HSM (Azure Key Vault, DigiCert Trusted Cloud). Plain `.pfx` no longer issued for new certificates.
+   - EV: USB token, fast SmartScreen reputation. OV: reputation accumulates more slowly.
+   - Token-free: **Azure Trusted Signing** — cloud signing (subscription, `azure-trusted-signing-cli` or signtool plugin).
+2. `signtool.exe` — Windows SDK component (VS Build Tools, Windows SDK component selected). Script searches PATH, then `vswhere`.
+3. Timestamp server (free): `http://timestamp.digicert.com`, `https://timestamp.certum.pl`, `http://timestamp.sectigo.com`.
 
-### Build + signing (script)
+### Build and sign
 
 ```powershell
-# build only (native msvc target on a Windows host)
+# Build only (native msvc target, Windows host)
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
 
-# build + signing (the most suitable certificate from the store)
+# Build + sign (best matching certificate from the store)
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Sign
 
-# a specific certificate
+# Specific certificate
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Sign -Thumbprint "ABCD1234..."
 powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1 -Sign -Subject "TinyDict OÜ"
 ```
 
-The script: runs `cargo tauri build` (on a Windows host — msvc, NSIS +
-MSI bundles), puts the artifacts in `dist/`, signs the exe files with signtool
-(SHA256 + timestamp) and runs `signtool verify /pa`. The uninstaller is included in
-the signed installer — it does not need to be signed separately.
+Script: `cargo tauri build` on a Windows host (msvc, NSIS + MSI), artifacts to `dist/`, exe files signed with signtool (SHA256 + timestamp), then `signtool verify /pa`. Uninstaller is included in the signed installer — no separate signing needed.
 
-### CI option
+### CI
 
-`tauri.conf.json → bundle.windows.sign_command` — a command with the `%1`
-placeholder (path to the binary); the bundler invokes it for each file at build
-time. Works with signtool using a token on the runner or with the Azure Trusted Signing CLI.
-On Linux hosts signing is skipped (the cross-build remains unsigned).
-
----
+`tauri.conf.json → bundle.windows.sign_command`: command with `%1` placeholder (path to the binary); bundler invokes it per file at build time. Works with signtool (token on runner) or Azure Trusted Signing CLI. Not currently set in `tauri.conf.json`. On Linux hosts signing is skipped (cross-build stays unsigned).
 
 ## macOS
 
-### What you need
+### Requirements
 
-1. **Apple Developer Program** — $99/year → a
-   **"Developer ID Application"** certificate with its private key in the keychain
-   (for CI — export/import a `.p12`).
-2. **Xcode Command Line Tools** — `codesign`, `xcrun notarytool`, `stapler`
-   (`xcode-select --install`).
-3. **Notarization credentials** (any of the following):
-   - Apple ID + **app-specific password** (created at appleid.apple.com →
-     "App-Specific Passwords") + team ID;
-   - App Store Connect **API key** — Key ID + Issuer ID + the `.p8` file
-     (downloadable once) — more convenient for CI.
-4. Notarization is mandatory: Apple issues a ticket, and `stapler` staples it to
-   the file — otherwise Gatekeeper will not let it through even after signing.
+1. Apple Developer Program ($99/year) → **"Developer ID Application"** certificate + private key in the keychain (for CI: export/import a `.p12`).
+2. Xcode Command Line Tools — `codesign`, `xcrun notarytool`, `stapler` (`xcode-select --install`).
+3. Notarization credentials (one of):
+   - Apple ID + **app-specific password** (appleid.apple.com → "App-Specific Passwords") + team ID.
+   - App Store Connect **API key** — Key ID + Issuer ID + `.p8` file (downloadable once). Preferred for CI.
+4. Notarization is mandatory: Apple issues a ticket, `stapler` staples it — otherwise Gatekeeper blocks even a signed build.
 
-### Why quarantine cannot be "removed" from the build
+### Quarantine
 
-`com.apple.quarantine` is not a build defect: macOS marks every file that
-arrives from the internet (browser, GitHub, …) with it, and Gatekeeper then
-checks the signature. There is no flag in `tauri.conf.json`, `codesign` or the
-packaging that prevents that mark. The only way for a normal user to open the
-app without touching quarantine is the chain above: **Developer ID signature →
-notarization → stapled ticket**, distributed as a `.dmg` (not a zip of an
-unsigned `.app` cross-built on Linux — that stays blocked forever).
+`com.apple.quarantine` is not a build defect: macOS marks every internet-downloaded file with it, then Gatekeeper checks the signature. No flag in `tauri.conf.json`, `codesign`, or packaging prevents the mark. Distribution path: **Developer ID signature → notarization → stapled ticket**, shipped as `.dmg` (not a zip of an unsigned `.app` cross-built on Linux — that stays blocked).
 
-Disabling quarantine/Gatekeeper on the user's machine
-(`sudo spctl --master-disable`, `xattr -dr com.apple.quarantine …`) is a
-per-machine workaround, not a fix for distribution: it weakens the system,
-Apple may re-enable it, and telling users to do it does not scale. Use it only
-for your own test builds.
+Per-machine workarounds (`sudo spctl --master-disable`, `xattr -dr com.apple.quarantine …`): weaken the system, Apple may re-enable, do not scale. Test builds only.
 
-### Free alternative: build on the target Mac
+### Local build (no signing)
 
-`scripts/build-local-macos.sh` installs the toolchain, fetches the models and
-compiles the `.app` on the user's own Mac. Because the binary is produced
-locally, macOS does not mark it with `com.apple.quarantine` and Gatekeeper
-lets it open without any signature. The script must be shipped with the
-source tree (or a source tarball) — it is not a standalone installer, and
-obfuscating the sources would defeat the purpose. For prebuilt binaries
-distributed to many users, Developer ID + notarization above is still the
-only clean path.
+`scripts/build-local-macos.sh` installs the toolchain, fetches models, builds `.app` on the user's own Mac. Locally produced binary gets no `com.apple.quarantine`, so Gatekeeper opens it unsigned. Ship the script with the source tree (or source tarball) — it is not a standalone installer.
 
-### Build + signing + notarization (script)
+### Build, sign, notarize
 
 ```sh
 ./scripts/build-macos.sh                       # build only (unsigned)
 UNIVERSAL=0 ./scripts/build-macos.sh           # x86_64 + aarch64 separately
 
-SIGN=1 ./scripts/build-macos.sh                # + signing (identity from the keychain)
+SIGN=1 ./scripts/build-macos.sh                # + signing (identity from keychain)
 IDENTITY="Developer ID Application: Your Name (TEAMID)" SIGN=1 ./scripts/build-macos.sh
 
-# + notarization (the tauri bundler does it itself when credentials are in the env):
+# + notarization (tauri bundler does it when credentials are in the env):
 APPLE_ID=you@mail.com APPLE_PASSWORD=abcd-efgh-ijkl-mnop APPLE_TEAM_ID=TEAMID SIGN=1 ./scripts/build-macos.sh
-# or an App Store Connect API key (APPLE_API_KEY is the Key ID, the .p8 is APPLE_API_KEY_PATH):
+# or App Store Connect API key (APPLE_API_KEY = Key ID, APPLE_API_KEY_PATH = .p8):
 APPLE_API_KEY=XXXXXXXXXX APPLE_API_ISSUER=xxxxxxxx-xxxx-... \
   APPLE_API_KEY_PATH=/path/AuthKey_XXXXXXXXXX.p8 SIGN=1 ./scripts/build-macos.sh
 ```
 
-On a macOS host the tauri bundler signs `.app`/`.dmg` on its own
-(`APPLE_SIGNING_IDENTITY` env / keychain; `bundle.macos.signingIdentity` is
-left `null` in `tauri.conf.json`, `hardenedRuntime` is on) and, upon finding
-notarization credentials in the environment, notarizes and staples. The script
-validates the credential set up front and verifies the result
-(`codesign --verify --deep --strict`, `spctl -a -vv`, `stapler validate`).
+On a macOS host the tauri bundler signs `.app`/`.dmg` itself (`APPLE_SIGNING_IDENTITY` env / keychain; `bundle.macos.signingIdentity` is `null` in `tauri.conf.json`; `hardenedRuntime` is on) and notarizes + staples when credentials are present. Script validates the credential set up front and verifies the result (`codesign --verify --deep --strict`, `spctl -a -vv`, `stapler validate`).
 
 ### CI (`.github/workflows/release-macos.yml`)
 
-The macOS release workflow imports the certificate into a throwaway keychain
-and builds signed + notarized dmgs when these repository secrets are set
-(otherwise it keeps building unsigned):
+Imports the certificate into a throwaway keychain; builds signed + notarized dmgs when these secrets are set, otherwise builds unsigned:
 
 | Secret | Contents |
 |---|---|
 | `APPLE_CERTIFICATE` | base64-encoded `.p12` (Developer ID Application + key) |
-| `APPLE_CERTIFICATE_PASSWORD` | password for the `.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | `.p12` password |
 | `APPLE_SIGNING_IDENTITY` | e.g. `Developer ID Application: Your Name (TEAMID)` |
 | `APPLE_API_ISSUER` | Issuer UUID from App Store Connect → Integrations |
 | `APPLE_API_KEY` | Key ID |
@@ -154,17 +97,12 @@ spctl -a -vv TinyDict.app
 xcrun stapler validate TinyDict_0.1.0_universal.dmg
 ```
 
----
+## Unsigned
 
-## What happens without signing
+- Windows: SmartScreen warning → "More info" → "Run anyway". No reputation accumulation.
+- macOS: Gatekeeper blocks `.app`/`.dmg`. Workarounds: right-click → "Open", or `xattr -dr com.apple.quarantine`.
 
-- **Windows**: SmartScreen warning "Windows protected your PC" →
-  "More info" → "Run anyway". Reputation does not accumulate.
-- **macOS**: Gatekeeper blocks `.app`/`.dmg` ("developer cannot be
-  verified"); workaround — right-click → "Open" or `xattr -dr com.apple.quarantine`.
+## Cost
 
-## Cost ballpark
-
-- Windows OV certificate: ~$70–200/year (depends on the CA); EV — more expensive, requires
-  a USB token; Azure Trusted Signing — from ~$7/month.
+- Windows OV: ~$70–200/year (CA-dependent). EV: higher, requires USB token. Azure Trusted Signing: from ~$7/month.
 - Apple Developer Program: $99/year.
