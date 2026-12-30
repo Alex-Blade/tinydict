@@ -98,7 +98,7 @@ unsafe extern "C" {
         user_context: *mut c_void,
         out_ref: *mut *mut c_void,
     ) -> i32;
-    fn UninstallEventHandler(handler_ref: *mut c_void) -> i32;
+    fn RemoveEventHandler(handler_ref: *mut c_void) -> i32;
     fn GetEventParameter(
         event: *mut c_void,
         desc_name: u32,
@@ -319,7 +319,7 @@ pub fn request_stop(stop_state: &StopState) {
     let handler = stop_state.handler.load(Ordering::Acquire);
     if !handler.is_null() {
         unsafe {
-            UninstallEventHandler(handler as *mut c_void);
+            RemoveEventHandler(handler as *mut c_void);
         }
         stop_state.handler.store(std::ptr::null_mut(), Ordering::Release);
     }
@@ -422,7 +422,7 @@ impl TriggerInner for MacosTrigger {
         let handler = self.stop.handler.load(Ordering::Acquire);
         if !handler.is_null() {
             unsafe {
-                UninstallEventHandler(handler as *mut c_void);
+                RemoveEventHandler(handler as *mut c_void);
             }
         }
     }
