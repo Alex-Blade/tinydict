@@ -67,7 +67,9 @@ build_linux() {
   local bdir="$ROOT/target/release/bundle"
   local f
   for f in "$bdir"/deb/*.deb "$bdir"/rpm/*.rpm "$bdir"/*.AppImage* "$bdir"/appimage/*.AppImage* "$bdir"/pacman/*.tar.gz; do
-    [ -e "$f" ] && cp "$f" "$OUT/" && echo "  -> $OUT/$(basename "$f")"
+    if [ -e "$f" ]; then
+      cp "$f" "$OUT/" && echo "  -> $OUT/$(basename "$f")"
+    fi
   done
 }
 
@@ -110,7 +112,9 @@ build_windows() {
   local bdir="$ROOT/target/x86_64-pc-windows-msvc/release/bundle"
   local f
   for f in "$bdir"/nsis/*setup*.exe "$bdir"/msi/*.msi; do
-    [ -e "$f" ] && cp "$f" "$OUT/" && echo "  -> $OUT/$(basename "$f")"
+    if [ -e "$f" ]; then
+      cp "$f" "$OUT/" && echo "  -> $OUT/$(basename "$f")"
+    fi
   done
   # No model files copied beside the portable exe: with embedded-models the
   # models live inside the binary, so the exe is one self-contained file.
