@@ -201,7 +201,22 @@ fn main() {
             get_status,
             toggle
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!())
+        .map(|app| {
+            app.run(|handle, event| {
+                // Reopening from the Dock/Finder is the moment a user
+                // notices the tray icon is gone (tauri#12060: the
+                // NSStatusItem vanishes silently). Recreate it then, so
+                // the app is reachable again without a full restart.
+                #[cfg(target_os = "macos")]
+                if let tauri::RunEvent::Reopen { .. } = event {
+                    if let Some(tray) = handle.try_state::<TrayIcon<Wry>>() {
+                        log::info!("tinydict: reopen — recreating the tray icon");
+                        let _ = tray.set_visible(false).and_then(|_| tray.set_visible(true));
+                    }
+                }
+            });
+        });
 
     if let Err(e) = res {
         let msg = format!("tinydict: startup failed: {e}\n\nLog: {}", log_path_display());
@@ -245,14 +260,23 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // Tray: icon + menu + events.
+    //
+    // `icon_as_template(false)` is explicit: the state icons differ only by
+    // colour (idle grey, listening blue, recording red, processing orange).
+    // As a template macOS renders them as a monochrome silhouette, so every
+    // state would look identical — and the user would have no indication
+    // that recording is running. A stable `with_id` also helps macOS keep
+    // the menu-bar item across relaunch.
     let menu = build_menu(&app.handle())?;
-    let tray = TrayIconBuilder::new()
+    let tray = TrayIconBuilder::with_id("tinydict-tray")
         .icon(Image::from_bytes(ICON_IDLE)?)
+        .icon_as_template(false)
         .tooltip("TinyDict")
         .menu(&menu)
         .on_menu_event(handle_menu_event)
         .build(app)?;
     app.manage(tray.clone());
+    app.manage(TrayApplied::default());
     log::info!("tinydict: tray ready");
 
     let app_handle = app.handle().clone();
@@ -424,10 +448,30 @@ fn status_thread(app: AppHandle, rx: mpsc::Receiver<EngineStatus>) {
     }
 }
 
+/// Last (state, last_error) actually pushed to the native tray.
+///
+/// Frequent `set_icon`/`set_tooltip` calls are what trigger the known
+/// Tauri/macOS bug (tauri-apps/tauri#12060): the `NSStatusItem` silently
+/// vanishes from the menu bar, with no error surfaced, leaving the app
+/// with no indication at all. The engine re-sends the same state on
+/// errors, so only touch the native tray when something really changed.
+#[derive(Default)]
+struct TrayApplied(Mutex<Option<(EngineState, Option<String>)>>);
+
 fn update_tray(app: &AppHandle, st: &EngineStatus) {
     let Some(tray) = app.try_state::<TrayIcon<Wry>>() else {
         return;
     };
+    let key = (st.state, st.last_error.clone());
+    {
+        let applied = app.state::<TrayApplied>();
+        if let Ok(mut guard) = applied.0.lock() {
+            if guard.as_ref() == Some(&key) {
+                return; // already displayed — do not poke the native tray
+            }
+            *guard = Some(key);
+        }
+    }
     let (icon, mut tip) = match st.state {
         EngineState::Idle => (ICON_IDLE, "TinyDict — ready".to_string()),
         EngineState::Listening => (
@@ -445,13 +489,24 @@ fn update_tray(app: &AppHandle, st: &EngineStatus) {
     if let Some(e) = &st.last_error {
         tip.push_str(&format!("  ⚠ {e}"));
     }
-    if let Ok(img) = Image::from_bytes(icon) {
-        if let Err(e) = tray.set_icon(Some(img)) {
-            log::warn!("tinydict: tray set_icon: {e}");
+    let apply = |tray: &TrayIcon<Wry>| -> Result<(), tauri::Error> {
+        if let Ok(img) = Image::from_bytes(icon) {
+            // Atomic icon + template flag: a separate set_icon_as_template
+            // call would render the icon twice and flicker.
+            tray.set_icon_with_as_template(Some(img), false)?;
         }
-    }
-    if let Err(e) = tray.set_tooltip(Some(tip)) {
-        log::warn!("tinydict: tray tooltip: {e}");
+        tray.set_tooltip(Some(tip.clone()))
+    };
+    if let Err(e) = apply(&tray) {
+        log::warn!("tinydict: tray update: {e} — recreating the tray icon");
+        // Recovery for #12060: hiding and re-showing recreates the
+        // NSStatusItem from the last applied icon/menu/tooltip. If the
+        // first attempt failed, re-apply after the recreation.
+        if let Err(e2) = tray.set_visible(false).and_then(|_| tray.set_visible(true)) {
+            log::warn!("tinydict: tray recreate: {e2}");
+        } else if let Err(e) = apply(&tray) {
+            log::warn!("tinydict: tray update after recreate: {e}");
+        }
     }
 }
 
