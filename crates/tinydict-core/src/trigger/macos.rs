@@ -52,8 +52,6 @@ const CG_EVENT_TYPE_TAP_DISABLED_BY_TIMEOUT: i32 = i32::MAX - 1; // 0xFFFFFFFE
 const CG_EVENT_TYPE_TAP_DISABLED_BY_USER_INPUT: i32 = i32::MAX; // 0xFFFFFFFF
 
 const CG_EVENT_FIELD_KEYBOARD_KEYCODE: i64 = 9; // kCGKeyboardEventKeycode
-/// kCGEventFlagMaskSecondaryFn (Fn/Globe).
-const CG_EVENT_FLAG_SECONDARY_FN: u64 = 0x0080_0000;
 
 // ---------------------------------------------------------------------------
 // FFI: CoreFoundation (run loop)
@@ -146,14 +144,40 @@ struct CallbackState {
     keycode: u32,
     hold_mode: bool,
     flags_based: bool,
-    /// Previous state of the Fn flag (for edge detection of flagsChanged).
-    fn_was_down: bool,
+    /// CGEventFlags bit for this key (modifiers / Fn only; 0 otherwise).
+    flag_bit: u64,
+    /// Previous state of `flag_bit` (for edge detection of flagsChanged).
+    flag_was_down: bool,
     /// The key is currently pressed (ignore auto-repeat).
     is_down: bool,
     detector: DoubleTapDetector,
     on_event: Arc<dyn Fn(TriggerEvent) + Send + Sync>,
     /// Mach port of the tap (for re-enabling on timeout). Null — combo mode.
     port: *mut c_void,
+    /// Install generation: cleanup of a dying trigger must not clear the
+    /// state installed by the next trigger on config reload.
+    generation: u64,
+}
+
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// CGEventFlags bit for a modifier / Fn keycode, or `None` for ordinary
+/// keys. Real hardware reports modifier presses only as `flagsChanged`
+/// (no `keyDown`/`keyUp`), so a tap masked with keyDown/keyUp alone never
+/// sees RCommand/RControl/RShift/ROption/Fn at all.
+fn flag_bit_for_keycode(keycode: u32) -> Option<u64> {
+    Some(match keycode {
+        0x36 => 0x0010_0010, // kVK_RightCommand
+        0x37 => 0x0010_0008, // kVK_Command
+        0x38 => 0x0002_0002, // kVK_Shift (left)
+        0x3C => 0x0002_0004, // kVK_RightShift
+        0x3A => 0x0008_0020, // kVK_Option (left)
+        0x3D => 0x0008_0040, // kVK_RightOption
+        0x3B => 0x0004_0001, // kVK_Control (left)
+        0x3E => 0x0004_2000, // kVK_RightControl
+        0x3F => 0x0080_0000, // kVK_Function (Fn/Globe)
+        _ => return None,
+    })
 }
 
 // Safety: state is protected by a Mutex; CallbackState: Send (all fields are Send).
@@ -188,17 +212,28 @@ unsafe extern "C" fn tap_callback(
         }
 
         if st.flags_based {
-            // Fn/Globe arrives as flagsChanged: we catch the flag edges.
+            // Modifiers / Fn arrive as flagsChanged only: catch the flag edges.
+            // The event carries the keycode of the modifier that changed, so
+            // ignore flagsChanged for other modifiers.
             if event_type != CG_EVENT_TYPE_FLAGS_CHANGED {
                 return event;
             }
-            let fn_down = CGEventGetFlags(event) & CG_EVENT_FLAG_SECONDARY_FN != 0;
-            let down_edge = fn_down && !st.fn_was_down;
-            let up_edge = !fn_down && st.fn_was_down;
-            st.fn_was_down = fn_down;
+            let keycode = CGEventGetIntegerValueField(event, CG_EVENT_FIELD_KEYBOARD_KEYCODE) as u32;
+            if keycode != st.keycode {
+                return event;
+            }
+            let down = CGEventGetFlags(event) & st.flag_bit != 0;
+            let down_edge = down && !st.flag_was_down;
+            let up_edge = !down && st.flag_was_down;
+            st.flag_was_down = down;
             if down_edge {
+                log::info!(
+                    "tinydict: tap: flagsChanged down keycode={keycode:#X} hold_mode={}",
+                    st.hold_mode
+                );
                 handle_press(st);
             } else if up_edge {
+                log::info!("tinydict: tap: flagsChanged up keycode={keycode:#X}");
                 handle_release(st);
             }
             return event;
@@ -212,6 +247,15 @@ unsafe extern "C" fn tap_callback(
             CG_EVENT_TYPE_KEY_DOWN => {
                 if !st.is_down {
                     st.is_down = true;
+                    // Diagnostic: proves the tap actually saw the press.
+                    // A key reaching the focused app (e.g. typed in a
+                    // terminal) only proves the listen-only tap passed it
+                    // through — with Accessibility missing, the tap is
+                    // never created and this line never appears.
+                    log::info!(
+                        "tinydict: tap: keyDown keycode={keycode:#X} hold_mode={}",
+                        st.hold_mode
+                    );
                     handle_press(st);
                 }
                 // else: auto-repeat — ignore.
@@ -219,6 +263,7 @@ unsafe extern "C" fn tap_callback(
             CG_EVENT_TYPE_KEY_UP => {
                 if st.is_down {
                     st.is_down = false;
+                    log::info!("tinydict: tap: keyUp keycode={keycode:#X}");
                     handle_release(st);
                 }
             }
@@ -337,55 +382,105 @@ pub fn request_stop(stop_state: &StopState) {
 
 impl TriggerInner for MacosTrigger {
     fn run(&mut self) {
-        // Shared state for the callbacks (tap + carbon).
-        let flags_based = match self.spec {
-            TriggerSpec::DoubleTap(dt) => dt.flags_based,
-            _ => false,
-        };
+        let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let (keycode, hold_mode, window_ms) = match self.spec {
             TriggerSpec::DoubleTap(dt) => (dt.keycode, false, dt.window_ms),
             TriggerSpec::Hold { keycode } => (keycode, true, 0),
             TriggerSpec::Combo(_) => (0, false, 0),
         };
+        // Modifiers / Fn are flagsChanged-only, for both double-tap and hold
+        // (the old code special-cased only DoubleTap+Fn, so hold/doubletap on
+        // the default RCommand/RControl never fired).
+        let flag_bit = if matches!(self.spec, TriggerSpec::Combo(_)) {
+            None
+        } else {
+            flag_bit_for_keycode(keycode)
+        };
+        let flags_based = flag_bit.is_some();
 
-        // Carbon hotkey for combo mode.
+        // Carbon hotkey for combo mode. The shared state must be installed
+        // BEFORE registering: carbon_handler reads it, and previously combo
+        // mode never set it, so every hotkey press was silently dropped
+        // despite "carbon hotkey registered" in the log.
         if let TriggerSpec::Combo(combo) = self.spec {
+            *state() = Some(CallbackState {
+                keycode: 0,
+                hold_mode: false,
+                flags_based: false,
+                flag_bit: 0,
+                flag_was_down: false,
+                is_down: false,
+                detector: DoubleTapDetector::new(0),
+                on_event: self.on_event.clone(),
+                port: std::ptr::null_mut(),
+                generation,
+            });
             register_carbon(&combo, &self.stop);
         }
 
         // CGEventTap for double-tap / hold (combo mode does not create a tap).
+        //
+        // CGEventTapCreate returns NULL while Accessibility / Input
+        // Monitoring is not granted, and macOS cannot grant it from the
+        // app — the user has to toggle it in System Settings. But the
+        // previous code gave up permanently: it fell through to the park
+        // loop below and the trigger never fired, even after the grant,
+        // until an app restart. Retry every 2 s while alive so a grant
+        // takes effect without a restart (and log the failure once).
         if !matches!(self.spec, TriggerSpec::Combo(_)) {
             let mask: u64 = if flags_based {
                 1u64 << CG_EVENT_TYPE_FLAGS_CHANGED
             } else {
                 (1u64 << CG_EVENT_TYPE_KEY_DOWN) | (1u64 << CG_EVENT_TYPE_KEY_UP)
             };
-            let port = unsafe {
-                CGEventTapCreate(
-                    K_CF_SESSION_EVENT_TAP,
-                    K_CG_HEAD_INSERT_EVENT_TAP,
-                    K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                    mask,
-                    tap_callback,
-                    std::ptr::null_mut(),
-                )
-            };
-            if port.is_null() {
-                log::error!(
-                    "tinydict: CGEventTapCreate failed (needs Accessibility / \
-                     Input Monitoring permission?)"
+            log::info!(
+                "tinydict: trigger spec: hold_mode={hold_mode} keycode={keycode:#X} \
+                 flags_based={flags_based} mask={mask:#X}"
+            );
+            let mut port: *mut c_void = std::ptr::null_mut();
+            let mut reported_failure = false;
+            while self.stop.is_alive() {
+                port = unsafe {
+                    CGEventTapCreate(
+                        K_CF_SESSION_EVENT_TAP,
+                        K_CG_HEAD_INSERT_EVENT_TAP,
+                        K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
+                        mask,
+                        tap_callback,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if !port.is_null() {
+                    break;
+                }
+                if !reported_failure {
+                    reported_failure = true;
+                    log::error!(
+                        "tinydict: CGEventTapCreate failed — grant \
+                         Accessibility / Input Monitoring for TinyDict in \
+                         System Settings; retrying every 2 s until granted"
+                    );
+                }
+                std::thread::park_timeout(std::time::Duration::from_secs(2));
+            }
+            if !port.is_null() {
+                log::info!(
+                    "tinydict: CGEventTap created (keycode={keycode:#X}, \
+                     flags_based={flags_based})"
                 );
-            } else {
                 *state() = Some(CallbackState {
                     keycode,
                     hold_mode,
                     flags_based,
-                    fn_was_down: false,
+                    flag_bit: flag_bit.unwrap_or(0),
+                    flag_was_down: false,
                     is_down: false,
                     detector: DoubleTapDetector::new(window_ms),
                     on_event: self.on_event.clone(),
                     port,
+                    generation,
                 });
+                self.stop.hook.store(port as *mut (), Ordering::Release);
                 unsafe {
                     CGEventTapEnable(port, true);
                     let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
@@ -405,8 +500,16 @@ impl TriggerInner for MacosTrigger {
             std::thread::park_timeout(std::time::Duration::from_millis(200));
         }
 
-        // Cleanup.
-        *state() = None;
+        // Cleanup — only clear the shared state if it is still ours: on a
+        // config reload the next trigger may already have installed its own.
+        {
+            let mut guard = state();
+            if let Some(st) = guard.as_ref() {
+                if st.generation == generation {
+                    *guard = None;
+                }
+            }
+        }
         let port = self.stop.hook.load(Ordering::Acquire);
         if !port.is_null() {
             unsafe {
@@ -488,4 +591,27 @@ fn register_carbon(combo: &Combo, stop: &Arc<StopState>) {
     }
     stop.hotkey.store(hotkey_ref as *mut (), Ordering::Release);
     log::info!("tinydict: carbon hotkey registered (vk={:#X})", combo.keycode);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_bit_for_modifiers_and_fn() {
+        // Right-side modifiers (the UI's single-key defaults) and Fn/Globe.
+        assert_eq!(flag_bit_for_keycode(0x36), Some(0x0010_0010));
+        assert_eq!(flag_bit_for_keycode(0x3C), Some(0x0002_0004));
+        assert_eq!(flag_bit_for_keycode(0x3D), Some(0x0008_0040));
+        assert_eq!(flag_bit_for_keycode(0x3E), Some(0x0004_2000));
+        assert_eq!(flag_bit_for_keycode(0x3F), Some(0x0080_0000));
+        // Left-side modifiers too.
+        assert_eq!(flag_bit_for_keycode(0x37), Some(0x0010_0008));
+        assert_eq!(flag_bit_for_keycode(0x38), Some(0x0002_0002));
+        assert_eq!(flag_bit_for_keycode(0x3A), Some(0x0008_0020));
+        assert_eq!(flag_bit_for_keycode(0x3B), Some(0x0004_0001));
+        // Ordinary keys arrive as keyDown/keyUp, not flagsChanged.
+        assert_eq!(flag_bit_for_keycode(0x31), None); // Space
+        assert_eq!(flag_bit_for_keycode(0x00), None); // A
+    }
 }

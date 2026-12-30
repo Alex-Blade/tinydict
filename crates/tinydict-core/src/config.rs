@@ -146,11 +146,26 @@ impl WakeWordConfig {
 impl Default for TriggerConfig {
     fn default() -> Self {
         Self {
-            mode: TriggerMode::default(),
+            mode: default_trigger_mode(),
             double_tap_key: default_rare_key().to_string(),
             combo: Some("Ctrl+Alt+Space".to_string()),
             hold_key: default_rare_key().to_string(),
         }
+    }
+}
+
+/// Default trigger mode. On macOS it is `Hold`, not `Doubletap`: a single
+/// press/hold of RCommand never triggers system Dictation, whereas a
+/// double-tap of Fn/Command/Control is a built-in Dictation shortcut
+/// preset (see the rejection in `trigger_spec`).
+fn default_trigger_mode() -> TriggerMode {
+    #[cfg(target_os = "macos")]
+    {
+        TriggerMode::Hold
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        TriggerMode::Doubletap
     }
 }
 
@@ -239,6 +254,22 @@ impl Config {
                 let code = key_name_to_code(&self.trigger.double_tap_key).ok_or_else(|| {
                     format!("unknown doubleTapKey: {}", self.trigger.double_tap_key)
                 })?;
+                // macOS: double-tapping Fn/Globe, either Command or either
+                // Control is a built-in system Dictation shortcut preset
+                // (System Settings → Keyboard → Dictation). A listen-only
+                // CGEventTap cannot suppress it, so reject the key
+                // instead of installing a trigger that fights the OS.
+                // Hold / combo on the same keys are fine:
+                // Dictation needs a *double* press. The engine falls back
+                // to the default (Hold on RCommand) and reports the error.
+                #[cfg(target_os = "macos")]
+                if matches!(code, 0x36 | 0x37 | 0x3B | 0x3E | 0x3F) {
+                    return Err(format!(
+                        "doubleTapKey '{}' conflicts with macOS system Dictation \
+                         (Fn/Command/Control double-tap) — use Hold or a combination",
+                        self.trigger.double_tap_key
+                    ));
+                }
                 Ok(TriggerSpec::DoubleTap(DoubleTapConfig {
                     keycode: code,
                     window_ms: 350,
@@ -651,7 +682,7 @@ mod tests {
         assert_eq!(back.language, Language::Auto);
         assert_eq!(back.injection, Injection::Type);
         assert!(!back.autostart);
-        assert_eq!(back.trigger.mode, TriggerMode::Doubletap);
+        assert_eq!(back.trigger.mode, default_trigger_mode());
         assert_eq!(back.wake_word.phrase, "hey dict");
         assert!(back.wake_word.phonetic);
         assert!(!back.wake_word.stop_by_voice);
@@ -750,15 +781,54 @@ mod tests {
         assert!(key_name_to_code("RCommand").is_some());
         assert!(key_name_to_code("bogus").is_none());
         assert!(key_name_to_code("Space").is_some());
+        // Ordinary (non-modifier) hold keys: Backslash is kVK_ANSI_Backslash.
+        #[cfg(target_os = "macos")]
+        assert_eq!(key_name_to_code("Backslash"), Some(keys::BACKSLASH));
+        #[cfg(target_os = "macos")]
+        assert_eq!(keys::BACKSLASH, 0x2A);
     }
 
     #[test]
     fn trigger_spec_default() {
         let cfg = Config::default();
         let spec = cfg.trigger_spec().unwrap();
-        match spec {
-            TriggerSpec::DoubleTap(dt) => assert!(dt.keycode != 0),
-            _ => panic!("expected doubletap"),
+        #[cfg(not(target_os = "macos"))]
+        {
+            match spec {
+                TriggerSpec::DoubleTap(dt) => assert!(dt.keycode != 0),
+                _ => panic!("expected doubletap"),
+            }
         }
+        // macOS default is Hold (RCommand): a double-tap would hit
+        // system Dictation.
+        #[cfg(target_os = "macos")]
+        {
+            match spec {
+                TriggerSpec::Hold { keycode } => assert_eq!(keycode, keys::RIGHT_COMMAND),
+                _ => panic!("expected hold on macOS"),
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn doubletap_on_dictation_keys_rejected() {
+        // Fn/Globe, either Command, either Control — macOS Dictation presets.
+        for key in ["Fn", "RCommand", "RControl"] {
+            let mut cfg = Config::default();
+            cfg.trigger.mode = TriggerMode::Doubletap;
+            cfg.trigger.double_tap_key = key.to_string();
+            assert!(cfg.trigger_spec().is_err(), "{key} must be rejected");
+        }
+        // Shift / Option double-tap are not Dictation presets.
+        let mut cfg = Config::default();
+        cfg.trigger.mode = TriggerMode::Doubletap;
+        cfg.trigger.double_tap_key = "RShift".to_string();
+        assert!(cfg.trigger_spec().is_ok());
+        // Hold on the same keys is fine (Dictation needs a double press).
+        let mut cfg = Config::default();
+        cfg.trigger.mode = TriggerMode::Hold;
+        cfg.trigger.hold_key = "Fn".to_string();
+        assert!(cfg.trigger_spec().is_ok());
     }
 }
