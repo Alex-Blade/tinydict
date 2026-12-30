@@ -1,0 +1,61 @@
+name: Release macOS
+
+# Builds the macOS .dmg on a real Mac runner and attaches it to a release.
+# The Linux cross-build cannot create .dmg files (hdiutil is macOS-only,
+# CROSS-BUILD.md section 2), so the dmg comes from here. Run via
+# workflow_dispatch: pick the tag whose assets should receive the dmg.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach the dmg to (must already exist)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  macos-dmg:
+    name: macOS dmg
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch models
+        shell: bash
+        run: bash scripts/fetch-models.sh
+
+      - name: Build espeak-ng data (wake-word phonetics)
+        shell: bash
+        run: bash scripts/fetch-espeak-data.sh
+
+      - name: Tauri build
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Attach dmg to the release
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dmg="$(find target -path '*bundle/dmg/*.dmg' -type f | head -1)"
+          [ -n "$dmg" ] || { echo "no .dmg found under target/" >&2; exit 1; }
+          rid="$(curl -sS -f -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+          echo "release id: $rid — attaching: $dmg"
+          curl -sS -f -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/octet-stream" \
+            --data-binary @"$dmg" \
+            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$rid/assets?name=$(basename "$dmg")" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print("uploaded:", d["name"], d["size"])'
