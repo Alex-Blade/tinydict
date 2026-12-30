@@ -55,8 +55,25 @@ fn log_dir() -> Option<PathBuf> {
     Some(base.join("dev.tinydict.desktop"))
 }
 
+/// Daily rotation: a log file per calendar day (`tinydict-YYYY-MM-DD.log`,
+/// plus `-1`, `-2`, … suffixes past [`MAX_LOG_BYTES`]), and only the current
+/// day's files are kept — yesterday's logs are deleted, so the log dir does
+/// not grow without bound. The active file is re-opened when the day rolls
+/// over, so a long-running app never writes into a stale day's file.
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
 struct FileLogger {
-    file: Mutex<std::fs::File>,
+    state: Mutex<LoggerState>,
+}
+
+struct LoggerState {
+    file: std::fs::File,
+    /// `YYYY-MM-DD` of `file`.
+    day: String,
+    /// Suffix index of `file` within `day` (0 = no suffix).
+    seq: u32,
+    /// Bytes written to `file` since it was opened.
+    bytes: u64,
 }
 
 impl Log for FileLogger {
@@ -64,7 +81,8 @@ impl Log for FileLogger {
         true
     }
     fn log(&self, record: &Record) {
-        let ts = SystemTime::now()
+        let now = SystemTime::now();
+        let ts = now
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
@@ -74,15 +92,108 @@ impl Log for FileLogger {
             record.target(),
             record.args()
         );
-        if let Ok(mut f) = self.file.lock() {
-            let _ = f.write_all(line.as_bytes());
+        let Ok(mut state) = self.state.lock() else { return };
+        // Roll over at midnight, or when the day's file hits the size cap.
+        let today = today_string(now);
+        if state.day != today || state.bytes > MAX_LOG_BYTES {
+            let seq = if state.day != today { 0 } else { state.seq + 1 };
+            if let Some(dir) = log_dir() {
+                if let Ok((file, day, seq)) = open_log_file(&dir, &today, seq) {
+                    state.file = file;
+                    state.day = day;
+                    state.seq = seq;
+                    state.bytes = 0;
+                }
+            }
         }
+        let _ = state.file.write_all(line.as_bytes());
+        state.bytes = state.bytes.saturating_add(line.len() as u64);
     }
     fn flush(&self) {
-        if let Ok(mut f) = self.file.lock() {
-            let _ = f.flush();
+        if let Ok(mut state) = self.state.lock() {
+            let _ = state.file.flush();
         }
     }
+}
+
+/// Calendar date (`YYYY-MM-DD`, local time) of `now`, from the epoch alone —
+/// no date crate: civil-from-days (Howard Hinnant's algorithm).
+fn today_string(now: SystemTime) -> String {
+    let secs = now
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // UTC: no date crate in the tree, and a 24 h boundary in UTC is
+    // plenty for rotation/pruning.
+    let days = secs.div_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn log_file_name(day: &str, seq: u32) -> String {
+    if seq == 0 {
+        format!("tinydict-{day}.log")
+    } else {
+        format!("tinydict-{day}-{seq}.log")
+    }
+}
+
+/// Opens (appending to) the log file for `day` at `seq`, pruning older
+/// days first. Returns the file, its day and its suffix index.
+fn open_log_file(dir: &PathBuf, day: &str, seq: u32) -> std::io::Result<(std::fs::File, String, u32)> {
+    prune_old_logs(dir, day);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(log_file_name(day, seq)))?;
+    Ok((file, day.to_string(), seq))
+}
+
+/// Deletes every `tinydict-*.log` from a day before `today` (and the legacy
+/// single `tinydict.log`), so only today's logs survive a restart.
+fn prune_old_logs(dir: &PathBuf, today: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == "tinydict.log" {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        let Some(rest) = name.strip_prefix("tinydict-") else { continue };
+        let Some(rest) = rest.strip_suffix(".log") else { continue };
+        // Date part is the first 10 chars (`YYYY-MM-DD`); a `-N` size
+        // suffix may follow. String comparison works for ISO dates.
+        let date = &rest[..rest.len().min(10)];
+        if date.len() == 10 && date < today {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Level for `verbose`: info/debug diagnostics; otherwise warn/error only.
+/// `TINYDICT_VERBOSE=1` overrides the config (for debugging without the UI).
+fn verbose_enabled() -> bool {
+    if let Ok(v) = std::env::var("TINYDICT_VERBOSE") {
+        return matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+    }
+    log_dir()
+        .and_then(|d| Config::load(&d.join("config.json")).ok())
+        .map(|c| c.verbose)
+        .unwrap_or(false)
 }
 
 fn init_logger() {
@@ -90,22 +201,31 @@ fn init_logger() {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let path = dir.join("tinydict.log");
-    let Ok(file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    else {
+    let today = today_string(SystemTime::now());
+    let Ok((file, day, seq)) = open_log_file(&dir, &today, 0) else {
         return;
     };
     let _ = log::set_logger(Box::leak(Box::new(FileLogger {
-        file: Mutex::new(file),
+        state: Mutex::new(LoggerState {
+            file,
+            day,
+            seq,
+            bytes: 0,
+        }),
     })));
-    log::set_max_level(LevelFilter::Info);
-    log::info!("tinydict: log → {}", path.display());
+    apply_log_level(verbose_enabled());
+    log::info!("tinydict: log → {}", log_path_display());
+}
+
+/// Applies the current `verbose` setting to the global log level. Called
+/// from `apply_config`, so toggling the UI checkbox takes effect at once,
+/// without a restart.
+fn apply_log_level(verbose: bool) {
+    log::set_max_level(if verbose { LevelFilter::Debug } else { LevelFilter::Warn });
 }
 
 /// Writes a startup marker to the log dir and next to the exe — before the logger is initialized.
+/// Hidden: a dotfile on Unix (Finder / `ls` hide it), the Hidden attribute on Windows.
 fn canary() {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -122,9 +242,44 @@ fn canary() {
     }
     for dir in dirs {
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join("startup-canary.txt"), format!("started at {ts}\n"));
+        let path = dir.join(canary_file_name());
+        let _ = std::fs::write(&path, format!("started at {ts}\n"));
+        hide_canary(&path);
+        // Drop the pre-hidden name, if a previous version left one.
+        if canary_file_name() != "startup-canary.txt" {
+            let _ = std::fs::remove_file(dir.join("startup-canary.txt"));
+        }
     }
 }
+
+#[cfg(windows)]
+fn canary_file_name() -> &'static str {
+    "startup-canary.txt"
+}
+#[cfg(not(windows))]
+fn canary_file_name() -> &'static str {
+    ".startup-canary.txt"
+}
+
+/// Marks the canary file hidden on Windows (no-op elsewhere: the dotfile
+/// name already hides it). Best effort — the marker matters, not the flag.
+#[cfg(windows)]
+fn hide_canary(path: &std::path::Path) {
+    unsafe extern "system" {
+        fn SetFileAttributesW(lpFileName: *const u16, dwFileAttributes: u32) -> i32;
+    }
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x02;
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN);
+    }
+}
+#[cfg(not(windows))]
+fn hide_canary(_path: &std::path::Path) {}
 
 /// Modal dialog with the startup error (Windows): a silent exit without a dialog is
 /// the worst scenario for diagnostics.
@@ -220,7 +375,11 @@ fn main() {
 
 fn log_path_display() -> String {
     log_dir()
-        .map(|d| d.join("tinydict.log").display().to_string())
+        .map(|d| {
+            d.join(log_file_name(&today_string(SystemTime::now()), 0))
+                .display()
+                .to_string()
+        })
         .unwrap_or_else(|| "(not found)".into())
 }
 
@@ -392,6 +551,8 @@ fn apply_config(app: &AppHandle, cfg: Config) {
         log::error!("tinydict: saving config: {e}");
         return;
     }
+    apply_log_level(cfg.verbose);
+    log::info!("tinydict: verbose logging {}", if cfg.verbose { "on" } else { "off" });
     sync_autostart(app, cfg.autostart);
     app.state::<TinyDictState>().engine.reload_config();
     // Both entry points (tray menu and settings window) go through here,

@@ -345,6 +345,7 @@ async function loadConfig() {
   $("maxRecordSec").value = cfg.maxRecordSec;
   $("injection").value = cfg.injection;
   $("autostart").checked = !!cfg.autostart;
+  $("verbose").checked = !!cfg.verbose;
   const ww = cfg.wakeWord || {};
   setKeyBind("listenTrigger", ww.listenTrigger || "");
   $("wakePhrase").value = ww.phrase || "";
@@ -373,6 +374,7 @@ function collectConfig() {
     injection: $("injection").value,
     micDevice: $("micDevice").value || "default",
     autostart: $("autostart").checked,
+    verbose: $("verbose").checked,
     wakeWord: {
       listenTrigger: $("listenTrigger").dataset.value.trim() || null,
       phrase: $("wakePhrase").value.trim(),

@@ -149,8 +149,8 @@ Output: deb, rpm, AppImage, pacman-tar.gz in `target/release/bundle/`. Dependenc
 
 All artifacts include:
 
-- **Canary**: `startup-canary.txt` next to the exe and in the config-dir — written by the first instruction of `main()`. No file → crash before `main()` (loader/CRT).
-- **Log**: `<config-dir>/tinydict.log` (Windows: `%APPDATA%\dev.tinydict.desktop\`, Linux: `~/.config/...`, macOS: `~/Library/Application Support/...`). Written before any Tauri code.
+- **Canary**: hidden `startup-canary.txt` (Hidden attribute on Windows, `.startup-canary.txt` on macOS/Linux) next to the exe and in the config-dir — written by the first instruction of `main()`. No file → crash before `main()` (loader/CRT).
+- **Log**: `<config-dir>/tinydict-YYYY-MM-DD.log` (Windows: `%APPDATA%\dev.tinydict.desktop\`, Linux: `~/.config/...`, macOS: `~/Library/Application Support/...`). Written before any Tauri code. Rotates daily (plus `-N` suffixes past 2 MiB) and only the current day's files are kept — older days are pruned at startup and on rollover. By default only warn/error are written; the `verbose` config flag (Settings → Logging, or `TINYDICT_VERBOSE=1`) raises the level to debug and takes effect immediately.
 - **Panic hook**: panics go to the log (GUI app, no console).
 - **Fatal dialog**: if `tauri::run` returns an error — MessageBox (Windows) with the error text and the log path.
 
@@ -208,4 +208,4 @@ bash scripts/make-appbundle.sh target/x86_64-apple-darwin/release/tinydict x86_6
 bash scripts/make-appbundle.sh target/aarch64-apple-darwin/release/tinydict aarch64 dist/arm64tmp
 ```
 
-Post-build check (Windows): run → `startup-canary.txt` next to exe + log in `%APPDATA%\dev.tinydict.desktop\tinydict.log` → tray icon → double-press Right Ctrl (or hold, in hold mode) → text in the active field.
+Post-build check (Windows): run → hidden `startup-canary.txt` next to exe + log in `%APPDATA%\dev.tinydict.desktop\tinydict-YYYY-MM-DD.log` → tray icon → double-press Right Ctrl (or hold, in hold mode) → text in the active field.

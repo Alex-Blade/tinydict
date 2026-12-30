@@ -259,8 +259,8 @@ unsafe extern "C" fn tap_callback(
                 let down_edge = down && !b.flag_was_down;
                 let up_edge = !down && b.flag_was_down;
                 b.flag_was_down = down;
-                if down_edge { log::info!("tinydict: tap: flagsChanged down keycode={keycode:#X} listen={}", b.listen); handle_press(&on_event, b); }
-                else if up_edge { log::info!("tinydict: tap: flagsChanged up keycode={keycode:#X}"); handle_release(&on_event, b); }
+                if down_edge { log::debug!("tinydict: tap: flagsChanged down keycode={keycode:#X} listen={}", b.listen); handle_press(&on_event, b); }
+                else if up_edge { log::debug!("tinydict: tap: flagsChanged up keycode={keycode:#X}"); handle_release(&on_event, b); }
             }
             return event;
         }
@@ -268,10 +268,10 @@ unsafe extern "C" fn tap_callback(
             if b.flags_based || b.keycode != keycode { continue; }
             match event_type {
                 CG_EVENT_TYPE_KEY_DOWN => {
-                    if !b.is_down { b.is_down = true; log::info!("tinydict: tap: keyDown keycode={keycode:#X} listen={}", b.listen); handle_press(&on_event, b); }
+                    if !b.is_down { b.is_down = true; log::debug!("tinydict: tap: keyDown keycode={keycode:#X} listen={}", b.listen); handle_press(&on_event, b); }
                 }
                 CG_EVENT_TYPE_KEY_UP => {
-                    if b.is_down { b.is_down = false; log::info!("tinydict: tap: keyUp keycode={keycode:#X}"); handle_release(&on_event, b); }
+                    if b.is_down { b.is_down = false; log::debug!("tinydict: tap: keyUp keycode={keycode:#X}"); handle_release(&on_event, b); }
                 }
                 _ => {}
             }

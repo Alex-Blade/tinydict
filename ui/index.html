@@ -117,6 +117,19 @@
       </fieldset>
 
       <fieldset>
+        <legend>Logging</legend>
+        <label class="checkbox">
+          <input id="verbose" type="checkbox" />
+          Verbose logging
+        </label>
+        <p class="hint">
+          Off by default: only warnings and errors are written. Verbose adds
+          info/debug diagnostics. Logs rotate daily and only today's log is
+          kept. Takes effect immediately, no restart needed.
+        </p>
+      </fieldset>
+
+      <fieldset>
         <legend>Text injection</legend>
         <label>
           Method

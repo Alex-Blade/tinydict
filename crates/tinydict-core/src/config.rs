@@ -14,6 +14,7 @@
 //!   "injection": "type",            // type | paste
 //!   "micDevice": "default",         // "default" or a device name
 //!   "autostart": false,
+//!   "verbose": false,               // verbose logging (default: only warn/error)
 //!   "wakeWord": {                   // voice-activation mode (on-demand)
 //!     "phrase": "hey dict",         // activation phrase (any script)
 //!     "stopPhrase": "",             // stop phrase; empty = same as phrase
@@ -201,6 +202,11 @@ pub struct Config {
     #[serde(rename = "micDevice")]
     pub mic_device: String,
     pub autostart: bool,
+    /// Verbose logging: `false` (default) keeps only warn/error in the log
+    /// file; `true` enables info/debug. Applied live via `set_max_level`.
+    /// Logs rotate daily and only the current day's file is kept.
+    #[serde(default)]
+    pub verbose: bool,
     /// Wake-word (voice activation) mode settings.
     #[serde(rename = "wakeWord")]
     pub wake_word: WakeWordConfig,
@@ -215,6 +221,7 @@ impl Default for Config {
             injection: Injection::Type,
             mic_device: "default".to_string(),
             autostart: false,
+            verbose: false,
             wake_word: WakeWordConfig::default(),
         }
     }
@@ -726,6 +733,10 @@ mod tests {
         assert_eq!(back.language, Language::Auto);
         assert_eq!(back.injection, Injection::Type);
         assert!(!back.autostart);
+        assert!(!back.verbose);
+        // Old config files without the field default to quiet logging.
+        let legacy: Config = serde_json::from_str(r#"{"language": "en"}"#).unwrap();
+        assert!(!legacy.verbose);
         assert_eq!(back.trigger.mode, default_trigger_mode());
         assert_eq!(back.wake_word.phrase, "hey dict");
         assert!(back.wake_word.phonetic);
