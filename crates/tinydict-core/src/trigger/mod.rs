@@ -30,6 +30,8 @@ pub enum TriggerEvent {
     HoldEnd,
     /// A hotkey combination fired.
     Combo,
+    /// The separate listening-mode hotkey fired (toggle wake-word listening).
+    ListenToggle,
 }
 
 /// Double-tap configuration.
@@ -64,6 +66,28 @@ pub enum TriggerSpec {
     Hold { keycode: u32 },
     /// Hotkey combination.
     Combo(Combo),
+    /// Single clean press of a key (used for the listening-mode hotkey).
+    KeyPress {
+        keycode: u32,
+        flags_based: bool,
+    },
+}
+
+/// One installed binding: a spec plus whether it toggles listening mode
+/// (the separate optional hotkey) instead of starting a recording.
+#[derive(Debug, Clone, Copy)]
+pub struct TriggerBinding {
+    pub spec: TriggerSpec,
+    pub listen: bool,
+}
+
+impl TriggerBinding {
+    pub fn record(spec: TriggerSpec) -> Self {
+        Self { spec, listen: false }
+    }
+    pub fn listen(spec: TriggerSpec) -> Self {
+        Self { spec, listen: true }
+    }
 }
 
 /// Stop state shared between [`Trigger`] (drop) and the platform
@@ -79,6 +103,10 @@ pub struct StopState {
     pub hotkey: AtomicPtr<()>,
     /// EventHandlerRef (macOS Carbon).
     pub handler: AtomicPtr<()>,
+    /// Second Carbon hotkey (the listening hotkey).
+    pub hotkey2: AtomicPtr<()>,
+    /// Second Carbon handler.
+    pub handler2: AtomicPtr<()>,
     /// General "liveness" (noop triggers wake up on timeout).
     pub alive: AtomicBool,
 }
@@ -91,6 +119,8 @@ impl StopState {
             runloop: AtomicPtr::new(std::ptr::null_mut()),
             hotkey: AtomicPtr::new(std::ptr::null_mut()),
             handler: AtomicPtr::new(std::ptr::null_mut()),
+            hotkey2: AtomicPtr::new(std::ptr::null_mut()),
+            handler2: AtomicPtr::new(std::ptr::null_mut()),
             alive: AtomicBool::new(true),
         }
     }
@@ -127,11 +157,17 @@ impl Trigger {
     ///
     /// `on_event` is called from the platform callback context — it must
     /// be fast (sending into a channel) and `Send + Sync + 'static`.
-    pub fn spawn(spec: TriggerSpec, on_event: impl Fn(TriggerEvent) + Send + Sync + 'static) -> Self {
+    /// All bindings share one platform hook/tap, so the recording trigger
+    /// and the optional listening hotkey coexist without overwriting each
+    /// other's shared state.
+    pub fn spawn(
+        bindings: Vec<TriggerBinding>,
+        on_event: impl Fn(TriggerEvent) + Send + Sync + 'static,
+    ) -> Self {
         let stop = std::sync::Arc::new(StopState::new());
         let stop_thread = stop.clone();
         let on_event = std::sync::Arc::new(on_event);
-        let mut inner = platform_trigger(spec, on_event, stop_thread);
+        let mut inner = platform_trigger(bindings, on_event, stop_thread);
         std::thread::Builder::new()
             .name("tinydict-trigger".into())
             .spawn(move || inner.run())
@@ -147,21 +183,21 @@ impl Drop for Trigger {
 }
 
 fn platform_trigger(
-    spec: TriggerSpec,
+    bindings: Vec<TriggerBinding>,
     on_event: std::sync::Arc<dyn Fn(TriggerEvent) + Send + Sync>,
     stop: std::sync::Arc<StopState>,
 ) -> Box<dyn TriggerInner> {
     #[cfg(target_os = "windows")]
     {
-        return Box::new(windows::WindowsTrigger::new(spec, on_event, stop));
+        return Box::new(windows::WindowsTrigger::new(bindings, on_event, stop));
     }
     #[cfg(target_os = "macos")]
     {
-        return Box::new(macos::MacosTrigger::new(spec, on_event, stop));
+        return Box::new(macos::MacosTrigger::new(bindings, on_event, stop));
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (spec, on_event);
+        let _ = (bindings, on_event);
         Box::new(NoopTrigger::new(stop))
     }
 }

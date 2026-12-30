@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 
-use super::{Combo, DoubleTapDetector, StopState, TriggerEvent, TriggerInner, TriggerSpec};
+use super::{Combo, DoubleTapDetector, StopState, TriggerBinding, TriggerEvent, TriggerInner, TriggerSpec};
 
 // ---------------------------------------------------------------------------
 // FFI: CoreGraphics
@@ -139,27 +139,69 @@ const EVENT_NOT_HANDLED: i32 = -8984;
 const HOTKEY_SIGNATURE: u32 = 0x5444_4354;
 /// Hotkey identifier within the signature.
 const HOTKEY_ID: u32 = 1;
+const LISTEN_HOTKEY_ID: u32 = 2;
 
 // ---------------------------------------------------------------------------
 // Callback state
 // ---------------------------------------------------------------------------
 
-struct CallbackState {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BindingKind { DoubleTap, Hold, KeyPress }
+
+#[derive(Clone)]
+struct BindingState {
+    kind: BindingKind,
+    listen: bool,
     keycode: u32,
-    hold_mode: bool,
     flags_based: bool,
-    /// CGEventFlags bit for this key (modifiers / Fn only; 0 otherwise).
     flag_bit: u64,
-    /// Previous state of `flag_bit` (for edge detection of flagsChanged).
     flag_was_down: bool,
-    /// The key is currently pressed (ignore auto-repeat).
     is_down: bool,
     detector: DoubleTapDetector,
+}
+
+impl BindingState {
+    fn new(spec: TriggerSpec, listen: bool) -> Option<Self> {
+        match spec {
+            TriggerSpec::DoubleTap(dt) => Some(Self {
+                kind: BindingKind::DoubleTap,
+                listen,
+                keycode: dt.keycode,
+                flags_based: dt.flags_based,
+                flag_bit: flag_bit_for_keycode(dt.keycode).unwrap_or(0),
+                flag_was_down: false,
+                is_down: false,
+                detector: DoubleTapDetector::new(dt.window_ms),
+            }),
+            TriggerSpec::Hold { keycode } => Some(Self {
+                kind: BindingKind::Hold,
+                listen,
+                keycode,
+                flags_based: flag_bit_for_keycode(keycode).is_some(),
+                flag_bit: flag_bit_for_keycode(keycode).unwrap_or(0),
+                flag_was_down: false,
+                is_down: false,
+                detector: DoubleTapDetector::new(0),
+            }),
+            TriggerSpec::KeyPress { keycode, flags_based } => Some(Self {
+                kind: BindingKind::KeyPress,
+                listen,
+                keycode,
+                flags_based,
+                flag_bit: flag_bit_for_keycode(keycode).unwrap_or(0),
+                flag_was_down: false,
+                is_down: false,
+                detector: DoubleTapDetector::new(0),
+            }),
+            TriggerSpec::Combo(_) => None,
+        }
+    }
+}
+
+struct CallbackState {
+    bindings: Vec<BindingState>,
     on_event: Arc<dyn Fn(TriggerEvent) + Send + Sync>,
-    /// Mach port of the tap (for re-enabling on timeout). Null — combo mode.
     port: *mut c_void,
-    /// Install generation: cleanup of a dying trigger must not clear the
-    /// state installed by the next trigger on config reload.
     generation: u64,
 }
 
@@ -201,94 +243,56 @@ unsafe extern "C" fn tap_callback(
 ) -> *mut c_void {
     unsafe {
         let mut st = state();
-        let Some(st) = st.as_mut() else {
-            return event;
-        };
-
-        // The tap was disabled by the system (timeout / user input) — re-enable it.
+        let Some(st) = st.as_mut() else { return event; };
         if event_type == CG_EVENT_TYPE_TAP_DISABLED_BY_TIMEOUT
             || event_type == CG_EVENT_TYPE_TAP_DISABLED_BY_USER_INPUT
         {
-            if !st.port.is_null() {
-                CGEventTapEnable(st.port, true);
-            }
+            if !st.port.is_null() { CGEventTapEnable(st.port, true); }
             return event;
         }
-
-        if st.flags_based {
-            // Modifiers / Fn arrive as flagsChanged only: catch the flag edges.
-            // The event carries the keycode of the modifier that changed, so
-            // ignore flagsChanged for other modifiers.
-            if event_type != CG_EVENT_TYPE_FLAGS_CHANGED {
-                return event;
-            }
-            let keycode = CGEventGetIntegerValueField(event, CG_EVENT_FIELD_KEYBOARD_KEYCODE) as u32;
-            if keycode != st.keycode {
-                return event;
-            }
-            let down = CGEventGetFlags(event) & st.flag_bit != 0;
-            let down_edge = down && !st.flag_was_down;
-            let up_edge = !down && st.flag_was_down;
-            st.flag_was_down = down;
-            if down_edge {
-                log::info!(
-                    "tinydict: tap: flagsChanged down keycode={keycode:#X} hold_mode={}",
-                    st.hold_mode
-                );
-                handle_press(st);
-            } else if up_edge {
-                log::info!("tinydict: tap: flagsChanged up keycode={keycode:#X}");
-                handle_release(st);
-            }
-            return event;
-        }
-
         let keycode = CGEventGetIntegerValueField(event, CG_EVENT_FIELD_KEYBOARD_KEYCODE) as u32;
-        if keycode != st.keycode {
+        if event_type == CG_EVENT_TYPE_FLAGS_CHANGED {
+            for b in &mut st.bindings {
+                if !b.flags_based || b.keycode != keycode { continue; }
+                let down = CGEventGetFlags(event) & b.flag_bit != 0;
+                let down_edge = down && !b.flag_was_down;
+                let up_edge = !down && b.flag_was_down;
+                b.flag_was_down = down;
+                if down_edge { log::info!("tinydict: tap: flagsChanged down keycode={keycode:#X} listen={}", b.listen); handle_press(st, b); }
+                else if up_edge { log::info!("tinydict: tap: flagsChanged up keycode={keycode:#X}"); handle_release(st, b); }
+            }
             return event;
         }
-        match event_type {
-            CG_EVENT_TYPE_KEY_DOWN => {
-                if !st.is_down {
-                    st.is_down = true;
-                    // Diagnostic: proves the tap actually saw the press.
-                    // A key reaching the focused app (e.g. typed in a
-                    // terminal) only proves the listen-only tap passed it
-                    // through — with Accessibility missing, the tap is
-                    // never created and this line never appears.
-                    log::info!(
-                        "tinydict: tap: keyDown keycode={keycode:#X} hold_mode={}",
-                        st.hold_mode
-                    );
-                    handle_press(st);
+        for b in &mut st.bindings {
+            if b.flags_based || b.keycode != keycode { continue; }
+            match event_type {
+                CG_EVENT_TYPE_KEY_DOWN => {
+                    if !b.is_down { b.is_down = true; log::info!("tinydict: tap: keyDown keycode={keycode:#X} listen={}", b.listen); handle_press(st, b); }
                 }
-                // else: auto-repeat — ignore.
-            }
-            CG_EVENT_TYPE_KEY_UP => {
-                if st.is_down {
-                    st.is_down = false;
-                    log::info!("tinydict: tap: keyUp keycode={keycode:#X}");
-                    handle_release(st);
+                CG_EVENT_TYPE_KEY_UP => {
+                    if b.is_down { b.is_down = false; log::info!("tinydict: tap: keyUp keycode={keycode:#X}"); handle_release(st, b); }
                 }
+                _ => {}
             }
-            _ => {}
         }
         event
     }
 }
 
-fn handle_press(st: &mut CallbackState) {
-    if st.hold_mode {
-        (st.on_event)(TriggerEvent::HoldStart);
-    } else if st.detector.on_key_down(std::time::Instant::now()) {
-        (st.on_event)(TriggerEvent::DoubleTap);
+fn handle_press(st: &mut CallbackState, b: &mut BindingState) {
+    match b.kind {
+        BindingKind::Hold => (st.on_event)(TriggerEvent::HoldStart),
+        BindingKind::KeyPress => (st.on_event)(TriggerEvent::ListenToggle),
+        BindingKind::DoubleTap => {
+            if b.detector.on_key_down(std::time::Instant::now()) {
+                (st.on_event)(if b.listen { TriggerEvent::ListenToggle } else { TriggerEvent::DoubleTap });
+            }
+        }
     }
 }
 
-fn handle_release(st: &mut CallbackState) {
-    if st.hold_mode {
-        (st.on_event)(TriggerEvent::HoldEnd);
-    }
+fn handle_release(st: &mut CallbackState, b: &mut BindingState) {
+    if b.kind == BindingKind::Hold { (st.on_event)(TriggerEvent::HoldEnd); }
 }
 
 unsafe extern "C" fn carbon_handler(
@@ -297,28 +301,17 @@ unsafe extern "C" fn carbon_handler(
     _user_context: *mut c_void,
 ) -> i32 {
     unsafe {
-        let mut id = EventHotKeyID {
-            signature: 0,
-            id: 0,
-        };
-        let status = GetEventParameter(
-            event,
-            K_EVENT_PARAM_DIRECT_OBJECT,
-            TYPE_EVENT_HOT_KEY_ID,
-            std::ptr::null_mut(),
-            std::mem::size_of::<EventHotKeyID>() as u32,
-            std::ptr::null_mut(),
-            &mut id as *mut EventHotKeyID as *mut c_void,
-        );
-        if status != NO_ERR {
-            return EVENT_NOT_HANDLED;
-        }
-        if id.signature != HOTKEY_SIGNATURE || id.id != HOTKEY_ID {
+        let mut id = EventHotKeyID { signature: 0, id: 0 };
+        let status = GetEventParameter(event, K_EVENT_PARAM_DIRECT_OBJECT, TYPE_EVENT_HOT_KEY_ID,
+            std::ptr::null_mut(), std::mem::size_of::<EventHotKeyID>() as u32, std::ptr::null_mut(),
+            &mut id as *mut EventHotKeyID as *mut c_void);
+        if status != NO_ERR { return EVENT_NOT_HANDLED; }
+        if id.signature != HOTKEY_SIGNATURE || !(id.id == HOTKEY_ID || id.id == LISTEN_HOTKEY_ID) {
             return EVENT_NOT_HANDLED;
         }
         let mut st = state();
         if let Some(st) = st.as_mut() {
-            (st.on_event)(TriggerEvent::Combo);
+            (st.on_event)(if id.id == LISTEN_HOTKEY_ID { TriggerEvent::ListenToggle } else { TriggerEvent::Combo });
         }
         NO_ERR
     }
@@ -329,19 +322,19 @@ unsafe extern "C" fn carbon_handler(
 // ---------------------------------------------------------------------------
 
 pub struct MacosTrigger {
-    spec: TriggerSpec,
+    bindings: Vec<TriggerBinding>,
     on_event: Arc<dyn Fn(TriggerEvent) + Send + Sync>,
     stop: Arc<StopState>,
 }
 
 impl MacosTrigger {
     pub fn new(
-        spec: TriggerSpec,
+        bindings: Vec<TriggerBinding>,
         on_event: Arc<dyn Fn(TriggerEvent) + Send + Sync>,
         stop: Arc<StopState>,
     ) -> Self {
         Self {
-            spec,
+            bindings,
             on_event,
             stop,
         }
@@ -372,6 +365,22 @@ pub fn request_stop(stop_state: &StopState) {
         }
         stop_state.handler.store(std::ptr::null_mut(), Ordering::Release);
     }
+    for (slot, is_second) in [(&stop_state.hotkey, false), (&stop_state.hotkey2, true)] {
+        let h = slot.load(Ordering::Acquire);
+        if !h.is_null() {
+            unsafe { UnregisterEventHotKey(h as *mut c_void); }
+            if is_second { stop_state.hotkey2.store(std::ptr::null_mut(), Ordering::Release); }
+            else { stop_state.hotkey.store(std::ptr::null_mut(), Ordering::Release); }
+        }
+    }
+    for (slot, is_second) in [(&stop_state.handler, false), (&stop_state.handler2, true)] {
+        let h = slot.load(Ordering::Acquire);
+        if !h.is_null() {
+            unsafe { RemoveEventHandler(h as *mut c_void); }
+            if is_second { stop_state.handler2.store(std::ptr::null_mut(), Ordering::Release); }
+            else { stop_state.handler.store(std::ptr::null_mut(), Ordering::Release); }
+        }
+    }
     let rl = stop_state.runloop.load(Ordering::Acquire);
     if !rl.is_null() {
         unsafe {
@@ -387,122 +396,53 @@ pub fn request_stop(stop_state: &StopState) {
 impl TriggerInner for MacosTrigger {
     fn run(&mut self) {
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let (keycode, hold_mode, window_ms) = match self.spec {
-            TriggerSpec::DoubleTap(dt) => (dt.keycode, false, dt.window_ms),
-            TriggerSpec::Hold { keycode } => (keycode, true, 0),
-            TriggerSpec::Combo(_) => (0, false, 0),
-        };
-        // Modifiers / Fn are flagsChanged-only, for both double-tap and hold
-        // (the old code special-cased only DoubleTap+Fn, so hold/doubletap on
-        // the default RCommand/RControl never fired).
-        let flag_bit = if matches!(self.spec, TriggerSpec::Combo(_)) {
-            None
-        } else {
-            flag_bit_for_keycode(keycode)
-        };
-        let flags_based = flag_bit.is_some();
-
-        // Carbon hotkey for combo mode. The shared state must be installed
-        // BEFORE registering: carbon_handler reads it, and previously combo
-        // mode never set it, so every hotkey press was silently dropped
-        // despite "carbon hotkey registered" in the log.
-        if let TriggerSpec::Combo(combo) = self.spec {
-            *state() = Some(CallbackState {
-                keycode: 0,
-                hold_mode: false,
-                flags_based: false,
-                flag_bit: 0,
-                flag_was_down: false,
-                is_down: false,
-                detector: DoubleTapDetector::new(0),
-                on_event: self.on_event.clone(),
-                port: std::ptr::null_mut(),
-                generation,
-            });
-            register_carbon(&combo, &self.stop);
+        let tap_bindings: Vec<BindingState> = self.bindings.iter()
+            .filter_map(|b| BindingState::new(b.spec, b.listen)).collect();
+        let has_tap = !tap_bindings.is_empty();
+        let any_flags = tap_bindings.iter().any(|b| b.flags_based);
+        let any_plain = tap_bindings.iter().any(|b| !b.flags_based);
+        // Install shared state BEFORE registering Carbon hotkeys.
+        *state() = Some(CallbackState {
+            bindings: tap_bindings.clone(),
+            on_event: self.on_event.clone(),
+            port: std::ptr::null_mut(),
+            generation,
+        });
+        for b in &self.bindings {
+            if let TriggerSpec::Combo(combo) = b.spec {
+                register_carbon(&combo, b.listen, &self.stop);
+            }
         }
-
-        // CGEventTap for double-tap / hold (combo mode does not create a tap).
-        //
-        // Input Monitoring gates the tap, but `CGEventTapCreate` does NOT
-        // return NULL without it: the tap is created and only delivers
-        // events while this app is frontmost. So gate creation on
-        // `CGPreflightListenEventAccess` and retry every 2 s while alive,
-        // so a grant in System Settings takes effect without a restart
-        // (and log the failure once).
-        if !matches!(self.spec, TriggerSpec::Combo(_)) {
-            let mask: u64 = if flags_based {
-                1u64 << CG_EVENT_TYPE_FLAGS_CHANGED
-            } else {
-                (1u64 << CG_EVENT_TYPE_KEY_DOWN) | (1u64 << CG_EVENT_TYPE_KEY_UP)
-            };
-            log::info!(
-                "tinydict: trigger spec: hold_mode={hold_mode} keycode={keycode:#X} \
-                 flags_based={flags_based} mask={mask:#X}"
-            );
+        if has_tap {
+            let mut mask: u64 = 0;
+            if any_flags { mask |= 1u64 << CG_EVENT_TYPE_FLAGS_CHANGED; }
+            if any_plain { mask |= (1u64 << CG_EVENT_TYPE_KEY_DOWN) | (1u64 << CG_EVENT_TYPE_KEY_UP); }
+            log::info!("tinydict: trigger bindings: {mask:#X} flags_based={any_flags} plain={any_plain}");
             let mut port: *mut c_void = std::ptr::null_mut();
             let mut reported_failure = false;
             while self.stop.is_alive() {
                 if !unsafe { CGPreflightListenEventAccess() } {
                     if !reported_failure {
                         reported_failure = true;
-                        log::error!(
-                            "tinydict: Input Monitoring not granted — the \
-                             key trigger only works while TinyDict is \
-                             frontmost until granted. Enable TinyDict in \
-                             System Settings → Privacy & Security → Input \
-                             Monitoring; retrying every 2 s"
-                        );
+                        log::error!("tinydict: Input Monitoring not granted — the key trigger only works while TinyDict is frontmost until granted. Enable TinyDict in System Settings → Privacy & Security → Input Monitoring; retrying every 2 s");
                     }
                     std::thread::park_timeout(std::time::Duration::from_secs(2));
                     continue;
                 }
-                port = unsafe {
-                    CGEventTapCreate(
-                        K_CF_SESSION_EVENT_TAP,
-                        K_CG_HEAD_INSERT_EVENT_TAP,
-                        K_CG_EVENT_TAP_OPTION_LISTEN_ONLY,
-                        mask,
-                        tap_callback,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if !port.is_null() {
-                    if reported_failure {
-                        log::info!(
-                            "tinydict: Input Monitoring granted — creating \
-                             the key trigger now"
-                        );
-                    }
-                    break;
-                }
+                port = unsafe { CGEventTapCreate(K_CF_SESSION_EVENT_TAP, K_CG_HEAD_INSERT_EVENT_TAP, K_CG_EVENT_TAP_OPTION_LISTEN_ONLY, mask, tap_callback, std::ptr::null_mut()) };
+                if !port.is_null() { break; }
                 if !reported_failure {
                     reported_failure = true;
-                    log::error!(
-                        "tinydict: CGEventTapCreate failed — grant \
-                         Accessibility / Input Monitoring for TinyDict in \
-                         System Settings; retrying every 2 s until granted"
-                    );
+                    log::error!("tinydict: CGEventTapCreate failed — grant Accessibility / Input Monitoring for TinyDict in System Settings; retrying every 2 s until granted");
                 }
                 std::thread::park_timeout(std::time::Duration::from_secs(2));
             }
             if !port.is_null() {
-                log::info!(
-                    "tinydict: CGEventTap created (keycode={keycode:#X}, \
-                     flags_based={flags_based})"
-                );
-                *state() = Some(CallbackState {
-                    keycode,
-                    hold_mode,
-                    flags_based,
-                    flag_bit: flag_bit.unwrap_or(0),
-                    flag_was_down: false,
-                    is_down: false,
-                    detector: DoubleTapDetector::new(window_ms),
-                    on_event: self.on_event.clone(),
-                    port,
-                    generation,
-                });
+                log::info!("tinydict: CGEventTap created (bindings={})", tap_bindings.len());
+                // Re-install state with the real port (generation-guarded cleanup below).
+                if let Some(st) = state().as_mut() {
+                    if st.generation == generation { st.port = port; }
+                }
                 self.stop.hook.store(port as *mut (), Ordering::Release);
                 unsafe {
                     CGEventTapEnable(port, true);
@@ -511,109 +451,42 @@ impl TriggerInner for MacosTrigger {
                     self.stop.runloop.store(rl as *mut (), Ordering::Release);
                     CFRunLoopAddSource(rl, source, kCFRunLoopCommonModes);
                 }
-                // Block the thread on the run loop; exit — CFRunLoopStop from
-                // request_stop (Trigger drop).
                 unsafe { CFRunLoopRun() };
             }
         }
-
-        // Combo mode: Carbon events arrive on the application's main run loop;
-        // here we simply wait for the stop.
         while self.stop.is_alive() {
             std::thread::park_timeout(std::time::Duration::from_millis(200));
         }
-
-        // Cleanup — only clear the shared state if it is still ours: on a
-        // config reload the next trigger may already have installed its own.
         {
             let mut guard = state();
             if let Some(st) = guard.as_ref() {
-                if st.generation == generation {
-                    *guard = None;
-                }
+                if st.generation == generation { *guard = None; }
             }
         }
         let port = self.stop.hook.load(Ordering::Acquire);
-        if !port.is_null() {
-            unsafe {
-                CFMachPortInvalidate(port as *mut c_void);
-            }
-        }
-        let hotkey = self.stop.hotkey.load(Ordering::Acquire);
-        if !hotkey.is_null() {
-            unsafe {
-                UnregisterEventHotKey(hotkey as *mut c_void);
-            }
-        }
-        let handler = self.stop.handler.load(Ordering::Acquire);
-        if !handler.is_null() {
-            unsafe {
-                RemoveEventHandler(handler as *mut c_void);
-            }
-        }
+        if !port.is_null() { unsafe { CFMachPortInvalidate(port as *mut c_void); } }
+        request_stop(&self.stop);
     }
 }
 
-fn register_carbon(combo: &Combo, stop: &Arc<StopState>) {
-    // Carbon modifiers differ from CGEventFlags.
+fn register_carbon(combo: &Combo, listen: bool, stop: &Arc<StopState>) {
     let mut mods: u32 = 0;
-    if combo.shift {
-        mods |= 512; // shiftMask
-    }
-    if combo.meta {
-        mods |= 256; // cmdMask
-    }
-    if combo.alt {
-        mods |= 2048; // optionMask
-    }
-    if combo.ctrl {
-        mods |= 4096; // controlMask
-    }
-
-    let spec = EventTypeSpec {
-        event_class: K_EVENT_CLASS_KEYBOARD,
-        event_kind: K_EVENT_HOT_KEY_PRESSED,
-    };
+    if combo.shift { mods |= 512; }
+    if combo.meta { mods |= 256; }
+    if combo.alt { mods |= 2048; }
+    if combo.ctrl { mods |= 4096; }
+    let spec = EventTypeSpec { event_class: K_EVENT_CLASS_KEYBOARD, event_kind: K_EVENT_HOT_KEY_PRESSED };
     let mut handler_ref: *mut c_void = std::ptr::null_mut();
-    let status = unsafe {
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            Some(carbon_handler),
-            1,
-            &spec,
-            std::ptr::null_mut(),
-            &mut handler_ref,
-        )
-    };
-    if status != NO_ERR {
-        log::error!("tinydict: InstallEventHandler failed: {status}");
-        return;
-    }
-    stop.handler.store(handler_ref as *mut (), Ordering::Release);
-
+    let status = unsafe { InstallEventHandler(GetApplicationEventTarget(), Some(carbon_handler), 1, &spec, std::ptr::null_mut(), &mut handler_ref) };
+    if status != NO_ERR { log::error!("tinydict: InstallEventHandler failed: {status}"); return; }
+    if listen { stop.handler2.store(handler_ref as *mut (), Ordering::Release); }
+    else { stop.handler.store(handler_ref as *mut (), Ordering::Release); }
     let mut hotkey_ref: *mut c_void = std::ptr::null_mut();
-    let status = unsafe {
-        RegisterEventHotKey(
-            combo.keycode,
-            mods,
-            EventHotKeyID {
-                signature: HOTKEY_SIGNATURE,
-                id: HOTKEY_ID,
-            },
-            GetApplicationEventTarget(),
-            1, // kEventHotKeyExclusive
-            &mut hotkey_ref,
-        )
-    };
-    if status != NO_ERR {
-        log::error!(
-            "tinydict: RegisterEventHotKey failed: {status} (key taken? \
-             check system shortcuts)"
-        );
-        return;
-    }
-    stop.hotkey.store(hotkey_ref as *mut (), Ordering::Release);
-    log::info!("tinydict: carbon hotkey registered (vk={:#X})", combo.keycode);
+    let status = unsafe { RegisterEventHotKey(combo.keycode, mods, EventHotKeyID { signature: HOTKEY_SIGNATURE, id: if listen { LISTEN_HOTKEY_ID } else { HOTKEY_ID } }, GetApplicationEventTarget(), 1, &mut hotkey_ref) };
+    if status != NO_ERR { log::error!("tinydict: RegisterEventHotKey failed: {status} (key taken? check system shortcuts)"); return; }
+    if listen { stop.hotkey2.store(hotkey_ref as *mut (), Ordering::Release); }
+    else { stop.hotkey.store(hotkey_ref as *mut (), Ordering::Release); }
+    log::info!("tinydict: carbon hotkey registered (vk={:#X}, listen={listen})", combo.keycode);
 }
 
 #[cfg(test)]

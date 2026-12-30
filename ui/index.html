@@ -75,6 +75,14 @@
         </p>
         <button type="button" id="listen-toggle">Listen by voice</button>
         <label>
+          Listening hotkey (optional: a key or a combination)
+          <button type="button" class="keybind" id="listenTrigger" data-kind="any" data-value=""></button>
+        </label>
+        <p class="hint">
+          Separate from the recording trigger above: pressing it toggles
+          listening mode on/off. Leave empty to use only the button / tray.
+        </p>
+        <label>
           Activation phrase
           <input id="wakePhrase" type="text" placeholder="hey dict" autocomplete="off" />
         </label>

@@ -116,6 +116,12 @@ pub struct WakeWordConfig {
     /// (e.g. `"uk"`) halves the work. Empty = every model language enabled.
     #[serde(rename = "disabledLangs", default)]
     pub disabled_langs: Vec<String>,
+    /// Optional key or key combination that toggles listening mode on/off,
+    /// independent of the recording trigger. Either a single key name
+    /// (e.g. `"F9"`) or a combination string (e.g. `"Ctrl+Alt+L"`).
+    /// `None`/empty = no hotkey, use the tray menu / settings button.
+    #[serde(rename = "listenTrigger", default)]
+    pub listen_trigger: Option<String>,
 }
 
 impl Default for WakeWordConfig {
@@ -127,6 +133,7 @@ impl Default for WakeWordConfig {
             phonetic: true,
             lang: String::new(),
             disabled_langs: Vec::new(),
+            listen_trigger: None,
         }
     }
 }
@@ -242,6 +249,43 @@ impl Config {
         }
         self.wake_word.phrase = self.wake_word.phrase.trim().to_string();
         self.wake_word.stop_phrase = self.wake_word.stop_phrase.trim().to_string();
+        if let Some(v) = &mut self.wake_word.listen_trigger {
+            let v = v.trim().to_string();
+            if v.is_empty() {
+                self.wake_word.listen_trigger = None;
+            } else {
+                self.wake_word.listen_trigger = Some(v);
+            }
+        }
+    }
+
+    /// Listening-mode hotkey as a trigger spec, if configured.
+    ///
+    /// A string containing `+` is parsed as a combination (validated);
+    /// otherwise it is a single key — a clean press toggles listening.
+    /// `None` (unset/empty) means no hotkey. `Err` describes the bad value.
+    pub fn listen_trigger_spec(&self) -> Result<Option<TriggerSpec>, String> {
+        let Some(raw) = self
+            .wake_word
+            .listen_trigger
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        if raw.contains('+') {
+            validate_combo(raw)?;
+            let combo =
+                parse_combo(raw).ok_or_else(|| format!("cannot parse listenTrigger: {raw}"))?;
+            return Ok(Some(TriggerSpec::Combo(combo)));
+        }
+        let code = key_name_to_code(raw)
+            .ok_or_else(|| format!("unknown listenTrigger key: {raw}"))?;
+        Ok(Some(TriggerSpec::KeyPress {
+            keycode: code,
+            flags_based: is_flags_based_key(code),
+        }))
     }
 
     /// Trigger spec for the hook layer.
@@ -786,6 +830,33 @@ mod tests {
         assert_eq!(key_name_to_code("Backslash"), Some(keys::BACKSLASH));
         #[cfg(target_os = "macos")]
         assert_eq!(keys::BACKSLASH, 0x2A);
+    }
+
+    #[test]
+    fn listen_trigger_spec_key_and_combo() {
+        let mut cfg = Config::default();
+        assert!(cfg.listen_trigger_spec().unwrap().is_none());
+        cfg.wake_word.listen_trigger = Some("F9".to_string());
+        assert!(matches!(
+            cfg.listen_trigger_spec().unwrap(),
+            Some(TriggerSpec::KeyPress { .. })
+        ));
+        cfg.wake_word.listen_trigger = Some("Ctrl+Alt+L".to_string());
+        assert!(matches!(
+            cfg.listen_trigger_spec().unwrap(),
+            Some(TriggerSpec::Combo(_))
+        ));
+        cfg.wake_word.listen_trigger = Some("Bogus".to_string());
+        assert!(cfg.listen_trigger_spec().is_err());
+        // A bare key (even Space) is a valid single-press binding.
+        cfg.wake_word.listen_trigger = Some("Space".to_string());
+        assert!(matches!(
+            cfg.listen_trigger_spec().unwrap(),
+            Some(TriggerSpec::KeyPress { .. })
+        ));
+        // A malformed combination is rejected.
+        cfg.wake_word.listen_trigger = Some("Ctrl++".to_string());
+        assert!(cfg.listen_trigger_spec().is_err());
     }
 
     #[test]

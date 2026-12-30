@@ -204,21 +204,10 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .map(|app| {
-            app.run(|handle, event| {
-                // Reopening from the Dock/Finder is the moment a user
-                // notices the tray icon is gone (tauri#12060: the
-                // NSStatusItem vanishes silently). Recreate it then, so
-                // the app is reachable again without a full restart.
-                #[cfg(target_os = "macos")]
-                if let tauri::RunEvent::Reopen { .. } = event {
-                    // Dock click: the NSStatusItem may have silently
-                    // vanished (#12060) while the mic was in use. Just
-                    // toggling visibility is not enough — re-apply the
-                    // last known state so the icon actually comes back.
-                    log::info!("tinydict: reopen — recreating the tray icon");
-                    recreate_tray(&handle);
-                }
-            });
+            // LSUIElement: no Dock icon, so no RunEvent::Reopen — a vanished
+            // NSStatusItem (#12060) is recovered by `update_tray` on a
+            // failed apply, and the settings window can exit Listening.
+            app.run(|_, _| {});
         });
 
     if let Err(e) = res {
@@ -405,6 +394,9 @@ fn apply_config(app: &AppHandle, cfg: Config) {
     }
     sync_autostart(app, cfg.autostart);
     app.state::<TinyDictState>().engine.reload_config();
+    // Both entry points (tray menu and settings window) go through here,
+    // so the other side can re-read the file instead of showing stale values.
+    let _ = app.emit("config-changed", ());
     if let Ok(menu) = build_menu(app) {
         let tray = app.state::<TrayIcon<Wry>>();
         if let Err(e) = tray.set_menu(Some(menu)) {

@@ -15,7 +15,7 @@ use crate::audio;
 use crate::bundle::{self, ModelPaths};
 use crate::config::{Config, Injection};
 use crate::inject::inject;
-use crate::trigger::{Trigger, TriggerEvent, TriggerSpec};
+use crate::trigger::{Trigger, TriggerBinding, TriggerEvent};
 use crate::wakeword::{self, ListenerEvent};
 
 /// Current engine state (for the tray icon / tooltip).
@@ -431,19 +431,33 @@ impl Worker {
     fn install_trigger(&mut self) {
         // Stop the old trigger (drop → request_stop).
         self.trigger = None;
-        let spec: TriggerSpec = match self.cfg.trigger_spec() {
-            Ok(s) => s,
+        let mut bindings = Vec::new();
+        match self.cfg.trigger_spec() {
+            Ok(s) => bindings.push(TriggerBinding::record(s)),
             Err(e) => {
                 self.last_error = Some(format!("trigger: {e} (falling back to default)"));
                 log::error!("tinydict: {e}");
                 match Config::default().trigger_spec() {
-                    Ok(s) => s,
-                    Err(_) => return, // do not install a trigger
+                    Ok(s) => bindings.push(TriggerBinding::record(s)),
+                    Err(_) => {} // no recording trigger; listening hotkey may still work
                 }
             }
-        };
+        }
+        // Separate optional listening-mode hotkey (key or combination),
+        // installed on the same platform hook/tap as the recording trigger.
+        match self.cfg.listen_trigger_spec() {
+            Ok(Some(s)) => bindings.push(TriggerBinding::listen(s)),
+            Ok(None) => {}
+            Err(e) => {
+                self.last_error = Some(format!("listenTrigger: {e} (ignored)"));
+                log::error!("tinydict: {e}");
+            }
+        }
+        if bindings.is_empty() {
+            return; // do not install a trigger
+        }
         let tx = self.msg_tx.clone();
-        self.trigger = Some(Trigger::spawn(spec, move |ev| {
+        self.trigger = Some(Trigger::spawn(bindings, move |ev| {
             let _ = tx.send(EngineMsg::Trigger(ev));
         }));
         log::info!("tinydict: trigger installed");
@@ -479,6 +493,9 @@ impl Worker {
                     self.stop_recording();
                 }
             }
+            // Separate listening-mode hotkey: toggle wake-word listening.
+            // on_toggle_listening ignores Recording/Processing/Injecting.
+            TriggerEvent::ListenToggle => self.on_toggle_listening(),
         }
     }
 

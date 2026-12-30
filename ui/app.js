@@ -199,7 +199,9 @@ function renderKeyBind(btn) {
     return;
   }
   btn.textContent =
-    btn.dataset.kind === "combo" ? prettyCombo(raw) : prettySingle(raw);
+    btn.dataset.kind === "combo" || raw.includes("+")
+      ? prettyCombo(raw)
+      : prettySingle(raw);
 }
 
 function setKeyBind(id, raw) {
@@ -222,7 +224,11 @@ function startCapture(btn) {
   btn.classList.add("listening");
   btn.classList.remove("empty");
   btn.textContent =
-    capture.kind === "combo" ? "Press a combination…" : "Press a key…";
+    capture.kind === "combo"
+      ? "Press a combination…"
+      : capture.kind === "any"
+        ? "Press a key or a combination…"
+        : "Press a key…";
   showHint(btn, "");
 }
 
@@ -257,7 +263,7 @@ function onCaptureKeydown(e) {
 
   const mod = MODIFIER_CODES[e.code];
   if (mod) {
-    if (kind === "combo") {
+    if (kind === "combo" || kind === "any") {
       mods.add(mod);
       btn.textContent = comboLiveText(mods);
     } else if (e.code.endsWith("Right")) {
@@ -275,7 +281,7 @@ function onCaptureKeydown(e) {
 
   // Globe / Fn key (macOS).
   if (e.key === "🌐" || e.code === "Fn") {
-    if (kind === "single" && IS_MAC) {
+    if ((kind === "single" || kind === "any") && IS_MAC && mods.size === 0) {
       setKeyBind(btn.id, "Fn");
       stopCapture();
     } else {
@@ -290,13 +296,13 @@ function onCaptureKeydown(e) {
     return;
   }
 
-  if (kind === "single") {
+  if (kind === "single" || (kind === "any" && mods.size === 0)) {
     setKeyBind(btn.id, name);
     stopCapture();
     return;
   }
 
-  // Combo: at least one modifier must be held.
+  // Combo ("any" with modifiers held): at least one modifier must be held.
   if (mods.size === 0) {
     showHint(btn, "A combination needs at least one modifier (Ctrl / Alt / Shift / Win).");
     return;
@@ -340,6 +346,7 @@ async function loadConfig() {
   $("injection").value = cfg.injection;
   $("autostart").checked = !!cfg.autostart;
   const ww = cfg.wakeWord || {};
+  setKeyBind("listenTrigger", ww.listenTrigger || "");
   $("wakePhrase").value = ww.phrase || "";
   $("wakeStopPhrase").value = ww.stopPhrase || "";
   $("wakeStopByVoice").checked = !!ww.stopByVoice;
@@ -357,9 +364,9 @@ function collectConfig() {
   return {
     trigger: {
       mode: $("mode").value,
-      doubleTapKey: $("doubleTapKey").dataset.value || "RControl",
+      doubleTapKey: $("doubleTapKey").dataset.value || (IS_MAC ? "RCommand" : "RControl"),
       combo: combo.length ? combo : null,
-      holdKey: $("holdKey").dataset.value || "RControl",
+      holdKey: $("holdKey").dataset.value || (IS_MAC ? "RCommand" : "RControl"),
     },
     maxRecordSec: parseInt($("maxRecordSec").value, 10) || 120,
     language: $("language").value,
@@ -367,6 +374,7 @@ function collectConfig() {
     micDevice: $("micDevice").value || "default",
     autostart: $("autostart").checked,
     wakeWord: {
+      listenTrigger: $("listenTrigger").dataset.value.trim() || null,
       phrase: $("wakePhrase").value.trim(),
       stopPhrase: $("wakeStopPhrase").value.trim(),
       stopByVoice: $("wakeStopByVoice").checked,
@@ -406,6 +414,15 @@ async function init() {
   await loadConfig();
   renderStatus(await invoke("get_status"));
   window.__TAURI__.event.listen("engine-status", (e) => renderStatus(e.payload));
+  // Tray changes write the same config file: reload when the window is
+  // shown/focused or when the shell broadcasts a change, so the select
+  // never disagrees with the tray checkmarks.
+  window.__TAURI__.event.listen("config-changed", () => {
+    if (!capture) loadConfig();
+  });
+  window.addEventListener("focus", () => {
+    if (!capture) loadConfig();
+  });
   $("settings").addEventListener("submit", save);
   $("mic-refresh").addEventListener("click", () => refreshMics(null));
   $("listen-toggle").addEventListener("click", () => invoke("toggle_listening"));
