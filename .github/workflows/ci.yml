@@ -6,53 +6,66 @@ on:
   pull_request:
   workflow_dispatch:
 
+# Superseded runs on the same ref are cancelled instead of piling up.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  DEBIAN_FRONTEND: noninteractive
 
 jobs:
   test:
     name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
+      # Separate cache key from `bundle`: test builds debug, bundle builds
+      # release — sharing one key made the two jobs evict each other's
+      # artifacts and rebuild from scratch on every run.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             librsvg2-dev libxdo-dev libasound2-dev libssl-dev \
             curl wget file
 
-      - name: Fetch models
-        shell: bash
-        run: bash scripts/fetch-models.sh
-
-      - name: Build espeak-ng data (wake-word phonetics)
-        shell: bash
-        run: bash scripts/fetch-espeak-data.sh
+      # No model fetch here: tests run without the `embedded-models`
+      # feature, so models/ is never read. Fetching ~40 MB and building
+      # espeak-data on every test run was pure overhead.
 
       - name: cargo test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   bundle:
+    # Release builds are only needed on main (and manual runs): PRs get
+    # `test` only, which halves the PR wall time / minute burn.
+    if: github.event_name != 'pull_request'
     name: bundle (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -60,15 +73,25 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: bundle-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
             librsvg2-dev libxdo-dev libasound2-dev libssl-dev \
             curl wget file rpmlint
+
+      # Cache the (immutable) model files so repeat runs skip the ~40 MB
+      # download and the espeak-data build entirely.
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: models-${{ hashFiles('scripts/fetch-models.sh', 'scripts/fetch-espeak-data.sh') }}
 
       - name: Fetch models
         shell: bash

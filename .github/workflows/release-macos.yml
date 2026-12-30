@@ -8,6 +8,9 @@ name: Release macOS
 #                    (hdiutil packages whatever .app the bundler produced)
 # Run via workflow_dispatch: pick the tag whose assets should receive the
 # dmgs. Assets with the same names are replaced, so re-runs are safe.
+#
+# The two architectures build in parallel (matrix) and only the upload
+# step waits for both; previously they ran sequentially in one job.
 on:
   workflow_dispatch:
     inputs:
@@ -19,23 +22,42 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-macos-${{ inputs.tag }}
+  cancel-in-progress: true
+
 jobs:
-  macos-dmg:
-    name: macOS dmg
+  build:
+    name: macOS dmg (${{ matrix.target }})
     runs-on: macos-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
+      # Per-target key: the two matrix jobs build different targets and
+      # must not evict each other's cache.
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-${{ matrix.target }}
 
       - name: Install Tauri CLI
         run: npm install -g "@tauri-apps/cli@^2"
 
       - name: Add Intel (x86_64) target
+        if: matrix.target == 'x86_64-apple-darwin'
         run: rustup target add x86_64-apple-darwin
+
+      - uses: actions/cache@v4
+        with:
+          path: models
+          key: models-${{ hashFiles('scripts/fetch-models.sh', 'scripts/fetch-espeak-data.sh') }}
 
       - name: Fetch models
         shell: bash
@@ -45,13 +67,92 @@ jobs:
         shell: bash
         run: bash scripts/fetch-espeak-data.sh
 
-      - name: Tauri build (Apple Silicon)
-        working-directory: src-tauri
-        run: tauri build
+      # Signing is opt-in via secrets: with APPLE_CERTIFICATE set the dmgs are
+      # signed with Developer ID, notarized and stapled, so Gatekeeper lets
+      # users open them without removing com.apple.quarantine. Without the
+      # secrets the job falls back to the previous unsigned build.
+      # Required secrets (see SIGNING.md):
+      #   APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD,
+      #   APPLE_SIGNING_IDENTITY, APPLE_API_ISSUER, APPLE_API_KEY (Key ID),
+      #   APPLE_API_KEY_CONTENTS (.p8 contents), KEYCHAIN_PASSWORD (any string)
+      - name: Import Developer ID certificate (if secrets are set)
+        id: signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_CONTENTS: ${{ secrets.APPLE_API_KEY_CONTENTS }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLE_CERTIFICATE:-}" ]; then
+            echo "APPLE_CERTIFICATE not set — unsigned build (Gatekeeper will block downloads)."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          : "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_SIGNING_IDENTITY:?}" \
+            "${APPLE_API_ISSUER:?}" "${APPLE_API_KEY:?}" "${APPLE_API_KEY_CONTENTS:?}" \
+            "${KEYCHAIN_PASSWORD:?}"
+          echo "::add-mask::$APPLE_CERTIFICATE_PASSWORD"
+          echo "::add-mask::$APPLE_API_KEY_CONTENTS"
+          mkdir -p ~/.appstoreconnect
+          printf '%s' "$APPLE_API_KEY_CONTENTS" > ~/.appstoreconnect/AuthKey_${APPLE_API_KEY}.p8
+          chmod 600 ~/.appstoreconnect/AuthKey_${APPLE_API_KEY}.p8
+          keychain="$RUNNER_TEMP/keychain"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security default-keychain -s "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lock -t 3600 "$keychain"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$keychain"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security find-identity -v -p codesigning | grep -F "$APPLE_SIGNING_IDENTITY"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "APPLE_SIGNING_IDENTITY=$APPLE_SIGNING_IDENTITY"
+            echo "APPLE_API_ISSUER=$APPLE_API_ISSUER"
+            echo "APPLE_API_KEY=$APPLE_API_KEY"
+            echo "APPLE_API_KEY_PATH=$HOME/.appstoreconnect/AuthKey_${APPLE_API_KEY}.p8"
+          } >> "$GITHUB_ENV"
 
-      - name: Tauri build (Intel)
+      - name: Tauri build (${{ matrix.target }})
         working-directory: src-tauri
-        run: tauri build --target x86_64-apple-darwin
+        run: tauri build --target ${{ matrix.target }}
+
+      - name: Verify signed artifacts
+        if: steps.signing.outputs.signed == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for app in target/${{ matrix.target }}/release/bundle/macos/*.app; do
+            codesign --verify --deep --strict "$app"
+          done
+          for dmg in target/${{ matrix.target }}/release/bundle/dmg/*.dmg; do
+            xcrun stapler validate "$dmg"
+          done
+
+      - name: Upload dmg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dmg-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
+  upload:
+    name: Attach dmgs to release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dmg-*
+          merge-multiple: true
+          path: dmgs
 
       - name: Attach dmgs to the release
         env:
@@ -64,8 +165,7 @@ jobs:
             "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
             | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
           shopt -s nullglob
-          dmgs=( target/release/bundle/dmg/*.dmg
-                 target/x86_64-apple-darwin/release/bundle/dmg/*.dmg )
+          dmgs=( dmgs/*.dmg )
           [ "${#dmgs[@]}" -ge 2 ] || { echo "expected 2 .dmg files, found ${#dmgs[@]}: ${dmgs[*]-none}" >&2; exit 1; }
           for dmg in "${dmgs[@]}"; do
             name="$(basename "$dmg")"
