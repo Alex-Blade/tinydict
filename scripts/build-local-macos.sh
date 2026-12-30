@@ -338,11 +338,54 @@ fi
 [ -d "$APP" ] || { echo "Build finished but no .app at $APP" >&2; exit 1; }
 log "found: $APP"
 
-# Ad-hoc sign the locally built app (harmless, makes the local signature
-# explicit). Developer ID signing is not needed for a locally built copy.
-log "ad-hoc signing $APP"
-codesign --force --deep --sign - "$APP"
-codesign --verify --deep --strict "$APP" && ok "codesign (ad-hoc): OK"
+# Sign with a STABLE local identity, not ad-hoc. macOS TCC binds
+# Accessibility / Input Monitoring / Microphone grants to the code
+# signature (cdhash): an ad-hoc signature changes on every rebuild, so
+# every rebuild silently drops the grants the user gave — the toggle in
+# System Settings looks enabled, but CGPreflightListenEventAccess()
+# returns false for the new binary and the key trigger only works while
+# TinyDict is frontmost. A self-signed certificate (CN below) gives the
+# same signature on every rebuild, so grants persist.
+#   TINYDICT_SIGN_IDENTITY="Some Identity"  — use an existing identity.
+#   otherwise: reuse / generate "TinyDict Local Signing" in the login
+#   keychain; fall back to ad-hoc if that fails (build still works).
+SIGN_IDENTITY="${TINYDICT_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_IDENTITY" ] && security find-identity -p codesigning 2>/dev/null | grep -q '"TinyDict Local Signing"'; then
+  SIGN_IDENTITY="TinyDict Local Signing"
+fi
+if [ -z "$SIGN_IDENTITY" ] && command -v openssl >/dev/null 2>&1; then
+  log "creating local signing identity 'TinyDict Local Signing' (one-time)"
+  _sign_tmp="$(mktemp -d)" || _sign_tmp=""
+  if [ -n "$_sign_tmp" ] && (
+    cd "$_sign_tmp" || exit 1
+    openssl req -x509 -newkey rsa:2048 -days 3650 -nodes \
+      -keyout dev.key -out dev.crt \
+      -subj "/CN=TinyDict Local Signing" \
+      -addext "keyUsage=critical,digitalSignature" \
+      -addext "extendedKeyUsage=codeSigning" >/dev/null 2>&1 &&
+    openssl pkcs12 -export -legacy -in dev.crt -inkey dev.key \
+      -out dev.p12 -password pass:tinydict >/dev/null 2>&1 &&
+    security import dev.p12 -k "$HOME/Library/Keychains/login.keychain-db" \
+      -P tinydict -T /usr/bin/codesign >/dev/null 2>&1
+  ); then
+    SIGN_IDENTITY="TinyDict Local Signing"
+    ok "local signing identity created"
+  else
+    log "signing identity setup failed — falling back to ad-hoc"
+  fi
+  [ -n "$_sign_tmp" ] && rm -rf "$_sign_tmp"
+fi
+if [ -n "$SIGN_IDENTITY" ]; then
+  log "signing $APP with identity: $SIGN_IDENTITY"
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP" \
+    && codesign --verify --deep --strict "$APP" \
+    && ok "codesign ($SIGN_IDENTITY): OK"
+  codesign -dv --verbose=4 "$APP" 2>&1 | grep -E "Authority|Signature" | head -2 || true
+else
+  log "ad-hoc signing $APP (grants will reset on rebuild — set up a signing identity)"
+  codesign --force --deep --sign - "$APP"
+  codesign --verify --deep --strict "$APP" && ok "codesign (ad-hoc): OK"
+fi
 
 # ------------------------------------------------------------------ install
 step "Installing"

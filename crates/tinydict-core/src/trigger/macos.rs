@@ -468,6 +468,12 @@ impl TriggerInner for MacosTrigger {
                     )
                 };
                 if !port.is_null() {
+                    if reported_failure {
+                        log::info!(
+                            "tinydict: Input Monitoring granted — creating \
+                             the key trigger now"
+                        );
+                    }
                     break;
                 }
                 if !reported_failure {
