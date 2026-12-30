@@ -67,6 +67,16 @@ fn paste_text(text: &str) -> Result<(), String> {
     enigo
         .key(modifier, Direction::Press)
         .map_err(|e| format!("paste modifier: {e}"))?;
+    // Send 'v' as a real key, NOT Key::Unicode('v'): a Unicode character event
+    // does not combine with Ctrl into the Ctrl+V shortcut, so the target app
+    // would just insert the letter "v" instead of pasting. enigo exposes the
+    // letter keys (Key::V) only on Windows; elsewhere fall back to the Unicode
+    // variant (it compiles; Windows is the path that matters for the shortcut).
+    #[cfg(target_os = "windows")]
+    enigo
+        .key(Key::V, Direction::Click)
+        .map_err(|e| format!("paste key: {e}"))?;
+    #[cfg(not(target_os = "windows"))]
     enigo
         .key(Key::Unicode('v'), Direction::Click)
         .map_err(|e| format!("paste key: {e}"))?;
