@@ -400,7 +400,7 @@ impl Worker {
                 self.stop_listener();
                 // Hand the listener's recent audio to the recording so words
                 // spoken right after the phrase are not lost.
-                self.start_recording(Some((preroll, rate)));
+                self.start_recording(Some((preroll, rate)), false);
             }
             ListenerEvent::Failed(e) => {
                 self.last_error = Some(format!("wake listener: {e}"));
@@ -440,21 +440,21 @@ impl Worker {
         match ev {
             // Toggle mode (plan, M2): first press — start, second — stop.
             TriggerEvent::DoubleTap | TriggerEvent::Combo => match self.state {
-                EngineState::Idle => self.start_recording(None),
+                EngineState::Idle => self.start_recording(None, false),
                 // Hotkey during listening — hand the mic over to recording.
                 EngineState::Listening => {
                     self.stop_listener();
-                    self.start_recording(None);
+                    self.start_recording(None, false);
                 }
                 EngineState::Recording => self.stop_recording(),
                 _ => {} // Processing/Injecting — ignored silently.
             },
             TriggerEvent::HoldStart => {
                 match self.state {
-                    EngineState::Idle => self.start_recording(None),
+                    EngineState::Idle => self.start_recording(None, true),
                     EngineState::Listening => {
                         self.stop_listener();
-                        self.start_recording(None);
+                        self.start_recording(None, true);
                     }
                     // In Recording/Processing/Injecting — ignored silently.
                     _ => {}
@@ -470,11 +470,11 @@ impl Worker {
 
     fn on_toggle(&mut self) {
         match self.state {
-            EngineState::Idle => self.start_recording(None),
+            EngineState::Idle => self.start_recording(None, false),
             EngineState::Listening => {
                 // Manual toggle during listening — hand the mic to recording.
                 self.stop_listener();
-                self.start_recording(None);
+                self.start_recording(None, false);
             }
             EngineState::Recording => self.stop_recording(),
             _ => {}
@@ -501,7 +501,11 @@ impl Worker {
     /// triggered by the wake word: it carries the listener's recent audio (the
     /// words spoken right after the phrase) to prepend, and flags the transcript
     /// for leading-phrase stripping. Manual/hotkey recordings pass `None`.
-    fn start_recording(&mut self, wake_preroll: Option<(Vec<f32>, u32)>) {
+    ///
+    /// `hold` marks a hold-to-talk recording: it ends when the key is released,
+    /// so the stop-by-voice monitor is **not** started — an accidental stop
+    /// phrase spoken while the key is still held must not cut it short.
+    fn start_recording(&mut self, wake_preroll: Option<(Vec<f32>, u32)>, hold: bool) {
         if self.asr.is_none() {
             self.last_error = Some("models not loaded — recording unavailable".into());
             self.set_state(self.state); // resend the error into the status
@@ -525,7 +529,9 @@ impl Worker {
         let tx = self.msg_tx.clone();
 
         // Stop-by-voice: tap the recording stream into a monitor session.
-        let tap = if self.cfg.wake_word.stop_by_voice {
+        // Skipped for hold-to-talk: those end on key release, and an accidental
+        // stop phrase while the key is still held must not cut the recording.
+        let tap = if self.cfg.wake_word.stop_by_voice && !hold {
             Some(audio::ChunkBuf::new(128))
         } else {
             None
