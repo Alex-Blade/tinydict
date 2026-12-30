@@ -183,6 +183,10 @@ pub fn normalize_ipa(ipa: &str) -> String {
 pub struct Phonetics {
     data_dir: PathBuf,
     engines: HashMap<&'static str, espeak_ng::EspeakNg>,
+    /// word → normalized IPA, memoized. Live `Partial` hypotheses re-synthesize
+    /// the same words on every streaming pass, so caching keeps the listener
+    /// thread cheap. An empty value means "synthesized to nothing" (cached too).
+    cache: HashMap<String, String>,
     failed: bool,
 }
 
@@ -191,6 +195,7 @@ impl Phonetics {
         Self {
             data_dir,
             engines: HashMap::new(),
+            cache: HashMap::new(),
             failed: false,
         }
     }
@@ -231,10 +236,18 @@ impl Phonetics {
 
     /// Word → normalized IPA (None when the phonetic layer is unavailable).
     pub fn word_ipa(&mut self, word: &str) -> Option<String> {
+        if let Some(cached) = self.cache.get(word) {
+            return if cached.is_empty() {
+                None
+            } else {
+                Some(cached.clone())
+            };
+        }
         let voice = Self::voice_for(word);
         let engine = self.engine(voice)?;
         let ipa = engine.text_to_phonemes(word).ok()?;
         let norm = normalize_ipa(&ipa);
+        self.cache.insert(word.to_string(), norm.clone());
         if norm.is_empty() {
             None
         } else {
@@ -331,14 +344,67 @@ impl WakeMatcher {
 
     /// Does the tail of the rolling window match the phrase?
     fn check(&self) -> bool {
+        let window: Vec<(String, String)> = self.recent.iter().cloned().collect();
+        self.tail_matches(&window)
+    }
+
+    /// Feed the live (not-yet-final) hypothesis from a `Partial` event; true
+    /// when the phrase occurs in the current utterance.
+    ///
+    /// Unlike [`feed`], the hypothesis words are **not** persisted into the
+    /// rolling window: a `Partial` is re-emitted on every streaming pass and
+    /// refines itself, so each snapshot is checked on its own. The committed
+    /// window is prepended so a phrase spanning a mid-utterance pause still
+    /// matches. The phrase is looked for at **any** position (not just the
+    /// tail): a streaming pass can deliver the phrase plus the words that
+    /// follow it in one snapshot, and the phrase must still be caught. This is
+    /// what makes wake/stop detection immediate (mid-utterance) instead of
+    /// waiting for the end-of-turn pause a `Commit` requires.
+    pub fn feed_hypothesis(&mut self, open: &[tinyasr::Word], tail: &[tinyasr::Word]) -> bool {
+        let mut combined: Vec<(String, String)> = self.recent.iter().cloned().collect();
+        for w in open.iter().chain(tail.iter()) {
+            let norm = normalize_word(&w.text);
+            if norm.is_empty() {
+                continue;
+            }
+            let ipa = if self.phonetic {
+                self.phon.word_ipa(&norm).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            combined.push((norm, ipa));
+        }
+        self.matches_anywhere(&combined)
+    }
+
+    /// Does the tail of `window` (its last [`WakeMatcher::words`] entries) match
+    /// the phrase?
+    fn tail_matches(&self, window: &[(String, String)]) -> bool {
         let n = self.words.len();
-        if self.recent.len() < n {
+        if window.len() < n {
             return false;
         }
-        let window: Vec<&(String, String)> = self.recent.iter().rev().take(n).rev().collect();
+        self.matches_at(window, window.len() - n)
+    }
+
+    /// Does the phrase occur as a consecutive run of [`WakeMatcher::words`]
+    /// anywhere in `window`? Used for live hypotheses, where the phrase may be
+    /// followed by words that arrived in the same streaming snapshot.
+    fn matches_anywhere(&self, window: &[(String, String)]) -> bool {
+        let n = self.words.len();
+        if window.len() < n {
+            return false;
+        }
+        (0..=window.len() - n).any(|start| self.matches_at(window, start))
+    }
+
+    /// Does the phrase match the `n` words of `window` starting at `start`?
+    /// Text match or (when phonetic is on) phonetic match.
+    fn matches_at(&self, window: &[(String, String)], start: usize) -> bool {
+        let n = self.words.len();
         let mut text_all = true;
         let mut phon_all = true;
-        for (i, (rw, ripa)) in window.iter().enumerate() {
+        for (i, (rw, ripa)) in window[start..start + n].iter().enumerate() {
             let pw = &self.words[i];
             if !words_close_text(rw, pw) {
                 text_all = false;
@@ -350,13 +416,7 @@ impl WakeMatcher {
                 }
             }
         }
-        let hit = text_all || (self.phonetic && phon_all);
-        if hit {
-            // Cooldown: the phrase is consumed, the window starts over.
-            // (feed() takes &mut self — clearing happens in the caller path
-            // via `feed_checked`; here we only report.)
-        }
-        hit
+        text_all || (self.phonetic && phon_all)
     }
 
     /// Clear the rolling window (after a hit — cooldown).
@@ -604,17 +664,32 @@ where
     Ok(())
 }
 
-/// Feed resampled audio to the session; true when a committed phrase matched.
+/// Feed resampled audio to the session; true when the phrase matched.
+///
+/// Matches on both `Commit` (final words, emitted at the end-of-turn pause) and
+/// `Partial` (the live streaming hypothesis). Matching `Partial` too is what
+/// makes detection immediate: the phrase is recognised as soon as it is heard,
+/// without waiting for the speaker to pause — otherwise the user has to stop
+/// talking before recording starts, and anything spoken right after the wake
+/// word is swallowed by the listener session.
 fn match_commit(
     session: &mut tinyasr::Session<'_>,
     matcher: &mut WakeMatcher,
     audio: &[f32],
 ) -> bool {
     for ev in session.push(audio) {
-        if let tinyasr::Event::Commit(words) = ev {
-            if matcher.feed(&words) {
-                return true;
+        match ev {
+            tinyasr::Event::Commit(words) => {
+                if matcher.feed(&words) {
+                    return true;
+                }
             }
+            tinyasr::Event::Partial { open, tail } => {
+                if matcher.feed_hypothesis(&open, &tail) {
+                    return true;
+                }
+            }
+            _ => {}
         }
     }
     false
@@ -856,6 +931,53 @@ mod tests {
         assert!(!m.feed(&[word("blah")]));
         assert!(!m.feed(&[word("hey")]));
         assert!(m.feed(&[word("dict")]));
+    }
+
+    #[test]
+    fn matcher_partial_hypothesis_immediate() {
+        let dir = std::env::temp_dir();
+        let mut m = WakeMatcher::new(MatchKind::Wake, "hey dict", false, &dir).unwrap();
+        // Live hypothesis grows word by word — no Commit/pause involved.
+        assert!(!m.feed_hypothesis(&[word("hey")], &[]));
+        // Full phrase present in the hypothesis — hit immediately.
+        assert!(m.feed_hypothesis(&[word("hey")], &[word("dict")]));
+    }
+
+    #[test]
+    fn matcher_partial_hypothesis_tail_and_noise() {
+        let dir = std::env::temp_dir();
+        let mut m = WakeMatcher::new(MatchKind::Wake, "hey dict", false, &dir).unwrap();
+        // Noise before the phrase — the tail of the hypothesis is what matters.
+        assert!(!m.feed_hypothesis(&[], &[word("blah")]));
+        assert!(m.feed_hypothesis(&[word("blah")], &[word("hey"), word("dict")]));
+    }
+
+    #[test]
+    fn matcher_partial_spans_committed_window() {
+        let dir = std::env::temp_dir();
+        let mut m = WakeMatcher::new(MatchKind::Wake, "hey dict", false, &dir).unwrap();
+        // "hey" already committed (rolling window), "dict" still live in the
+        // hypothesis — the phrase spans both and must still match.
+        assert!(!m.feed(&[word("hey")]));
+        assert!(m.feed_hypothesis(&[], &[word("dict")]));
+    }
+
+    #[test]
+    fn matcher_partial_phrase_followed_by_words() {
+        let dir = std::env::temp_dir();
+        let mut m = WakeMatcher::new(MatchKind::Wake, "hey dict", false, &dir).unwrap();
+        // One streaming snapshot delivers the phrase *plus* the words that
+        // follow it — the phrase is no longer at the tail, but must still be
+        // caught (otherwise a fast utterance would never activate).
+        assert!(m.feed_hypothesis(&[], &[word("hey"), word("dict"), word("Vict.")]));
+    }
+
+    #[test]
+    fn matcher_partial_unrelated_hypothesis_no_hit() {
+        let dir = std::env::temp_dir();
+        let mut m = WakeMatcher::new(MatchKind::Wake, "hey dict", false, &dir).unwrap();
+        // An unrelated hypothesis must not activate on any position.
+        assert!(!m.feed_hypothesis(&[], &[word("hello"), word("world"), word("today")]));
     }
 
     #[test]
