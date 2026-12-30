@@ -29,6 +29,14 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# A freshly installed rustup lives in $HOME/.cargo/bin, but the shell
+# that started this script may still have the pre-install PATH (the
+# installer only edits rc files for future shells). Recover it here so
+# `need cargo` below does not fail right after a rustup install.
+if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
+  export PATH="$HOME/.cargo/bin:$PATH"
+  hash -r 2>/dev/null || true
+fi
 UNIVERSAL="${UNIVERSAL:-1}"
 # TARGET=x86_64-apple-darwin (or aarch64-apple-darwin): build only that
 # arch instead of both. Used by build-local-macos.sh on a native Mac.

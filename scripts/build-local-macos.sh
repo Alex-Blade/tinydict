@@ -189,29 +189,50 @@ rust_version_ok() { # >= 1.85
   [ -n "${major:-}" ] && [ -n "${minor:-}" ] && { [ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 85 ]; }; }
 }
 
+# Put $HOME/.cargo/bin at the front of PATH and drop the shell's
+# command hash cache. The rustup installer only edits ~/.zshrc /
+# ~/.bash_profile for future shells — the current shell still has the
+# old PATH, so every `cargo`/`rustup` call below must see the new
+# install through this explicit export, not through the rc files.
+add_cargo_to_path() {
+  case ":$PATH:" in
+    *":$HOME/.cargo/bin:"*) : ;;  # already present
+    *) export PATH="$HOME/.cargo/bin:$PATH" ;;
+  esac
+  hash -r 2>/dev/null || true
+}
+
 ensure_rust() {
   step "Checking Rust"
   # Pre-existing rustup install that is just missing from PATH: recover it
   # instead of installing over it (cleanup must never delete it).
   if ! command -v cargo >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/cargo" ]; then
     log "cargo found in $HOME/.cargo/bin but not in PATH — recovering PATH."
-    # shellcheck disable=SC1091
-    . "$HOME/.cargo/bin/env"
+    add_cargo_to_path
   fi
   if ! command -v cargo >/dev/null 2>&1; then
     if [ -d "$HOME/.rustup" ] || [ -x "$HOME/.cargo/bin/rustup" ]; then
       log "cargo not in PATH, but a rustup install exists under $HOME — using it."
-      export PATH="$HOME/.cargo/bin:$PATH"
+      add_cargo_to_path
     else
       log "cargo not found — installing Rust via rustup (official installer)."
       curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-      # shellcheck disable=SC1091
-      . "$HOME/.cargo/bin/env"
+      # The installer updates ~/.zshrc/~/.bash_profile for future shells
+      # only; the current shell's PATH is still the old one. Add the new
+      # install explicitly — otherwise the `rustup`/`rustc` calls below
+      # fail with "command not found" right after a successful install.
+      add_cargo_to_path
+      command -v cargo >/dev/null 2>&1 || { echo "rustup install finished but cargo is still not on PATH ($HOME/.cargo/bin missing?)" >&2; exit 1; }
       INSTALLED_RUSTUP=1
       ok "rustup installed (will be removed by cleanup)."
     fi
   else
     ok "cargo found: $(command -v cargo) ($(rustc --version 2>/dev/null || echo 'rustc unknown'))"
+  fi
+  if ! command -v rustup >/dev/null 2>&1; then
+    log "rustup not on PATH — adding $HOME/.cargo/bin and retrying."
+    add_cargo_to_path
+    command -v rustup >/dev/null 2>&1 || { echo "rustup not found on PATH; install Rust via rustup first." >&2; exit 1; }
   fi
   if ! rust_version_ok; then
     if ! rustup toolchain list 2>/dev/null | grep -q '^stable'; then
