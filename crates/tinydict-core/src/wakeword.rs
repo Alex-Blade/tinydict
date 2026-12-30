@@ -51,6 +51,34 @@ pub fn normalize_phrase(phrase: &str) -> Vec<String> {
         .collect()
 }
 
+/// Strip a trailing `phrase` from recognised text.
+///
+/// When a recording is ended by the stop word, that word lands at the very end
+/// of the transcript. Removing it (case/punctuation-insensitive, aligned to word
+/// boundaries via [`normalize_word`]) keeps the stop command out of the injected
+/// text. Returns `text` unchanged when it does not end with `phrase`, or when the
+/// phrase is empty. Only one trailing occurrence is removed.
+pub fn strip_trailing_phrase(text: &str, phrase: &str) -> String {
+    let phrase_words = normalize_phrase(phrase);
+    if phrase_words.is_empty() {
+        return text.to_string();
+    }
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let n = phrase_words.len();
+    if tokens.len() < n {
+        return text.to_string();
+    }
+    let tail: Vec<String> = tokens[tokens.len() - n..]
+        .iter()
+        .map(|t| normalize_word(t))
+        .collect();
+    if tail == phrase_words {
+        tokens[..tokens.len() - n].join(" ").trim().to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 /// Map a character to its base letter (common Latin diacritics); unknown
 /// characters pass through unchanged.
 fn fold_char(ch: char) -> char {
@@ -720,6 +748,24 @@ mod tests {
         assert_eq!(normalize_word("Déjà"), "deja");
         assert_eq!(normalize_word("123"), "");
         assert_eq!(normalize_phrase("  Hey,  DICT!  "), vec!["hey".to_string(), "dict".to_string()]);
+    }
+
+    #[test]
+    fn strip_trailing_stop_word() {
+        // single word, with trailing punctuation
+        assert_eq!(strip_trailing_phrase("привет мир стоп.", "стоп"), "привет мир");
+        // case-insensitive
+        assert_eq!(strip_trailing_phrase("Hello STOP", "stop"), "Hello");
+        // multi-word phrase
+        assert_eq!(strip_trailing_phrase("some text до свидания", "до свидания"), "some text");
+        // not at the end → unchanged
+        assert_eq!(strip_trailing_phrase("стоп привет", "стоп"), "стоп привет");
+        // no match → unchanged
+        assert_eq!(strip_trailing_phrase("привет мир", "стоп"), "привет мир");
+        // only the stop word → empty (nothing to inject)
+        assert_eq!(strip_trailing_phrase("стоп", "стоп"), "");
+        // empty phrase → unchanged
+        assert_eq!(strip_trailing_phrase("привет стоп", ""), "привет стоп");
     }
 
     #[test]

@@ -349,6 +349,20 @@ impl Worker {
         }
     }
 
+    /// Strip a trailing stop word from the transcript before injection. The stop
+    /// word ended the recording, so it is a command rather than content. Applied
+    /// only when stop-by-voice is enabled and a stop phrase is configured.
+    fn transcript_for_injection(&self, text: &str) -> String {
+        if !self.cfg.wake_word.stop_by_voice {
+            return text.to_string();
+        }
+        let stop = self.cfg.wake_word.effective_stop_phrase();
+        if stop.trim().is_empty() {
+            return text.to_string();
+        }
+        wakeword::strip_trailing_phrase(text, &stop)
+    }
+
     fn stop_listener(&mut self) {
         if let Some(mut l) = self.listener.take() {
             l.stop();
@@ -607,26 +621,37 @@ impl Worker {
                 self.end_record_flow();
             }
             Ok(text) => {
-                let preview: String = text.chars().take(160).collect();
-                log::info!(
-                    "tinydict: transcript ({} chars): {}",
-                    text.chars().count(),
-                    preview
-                );
-                self.set_state(EngineState::Injecting);
-                let injection: Injection = self.cfg.injection;
-                match inject(&text, injection) {
-                    Ok(()) => {
-                        self.last_transcript = Some(text.clone());
-                        self.last_error = None;
-                        log::info!("tinydict: text injected ({} chars)", text.chars().count());
+                // Drop a trailing stop word: it ended the recording, so it is a
+                // command, not content (only when stop-by-voice is enabled).
+                let text = self.transcript_for_injection(&text);
+                if text.trim().is_empty() {
+                    // The transcript was only the stop word — nothing to inject.
+                    self.end_record_flow();
+                } else {
+                    let preview: String = text.chars().take(160).collect();
+                    log::info!(
+                        "tinydict: transcript ({} chars): {}",
+                        text.chars().count(),
+                        preview
+                    );
+                    self.set_state(EngineState::Injecting);
+                    let injection: Injection = self.cfg.injection;
+                    match inject(&text, injection) {
+                        Ok(()) => {
+                            self.last_transcript = Some(text.clone());
+                            self.last_error = None;
+                            log::info!(
+                                "tinydict: text injected ({} chars)",
+                                text.chars().count()
+                            );
+                        }
+                        Err(e) => {
+                            log::error!("tinydict: injection: {e}");
+                            self.last_error = Some(format!("injection: {e}"));
+                        }
                     }
-                    Err(e) => {
-                        log::error!("tinydict: injection: {e}");
-                        self.last_error = Some(format!("injection: {e}"));
-                    }
+                    self.end_record_flow();
                 }
-                self.end_record_flow();
             }
             Err(e) => {
                 log::error!("tinydict: ASR: {e}");
