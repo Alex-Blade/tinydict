@@ -167,6 +167,49 @@ pub fn choose_input(
     Ok((device, native_rate, channels, format))
 }
 
+/// Brief (~300 ms) input stream used at startup to trigger the macOS
+/// microphone TCC prompt before any hotkey/recording event. Opening and
+/// playing an input stream with `NSMicrophoneUsageDescription` present
+/// is what makes macOS show the prompt; a denied mic then surfaces as
+/// silence on the first recording (see engine's rms check).
+/// Returns Ok even if no frames arrive (denied mics still build), but
+/// reports the frame count in the log.
+pub fn probe_microphone(device: Option<&str>) -> Result<(), String> {
+    let (dev, rate, channels, format) = choose_input(device)?;
+    let cfg = cpal::StreamConfig {
+        channels,
+        sample_rate: rate,
+        buffer_size: cpal::BufferSize::Default,
+    };
+    let frames = Arc::new(AtomicU32::new(0));
+    let cb_frames = frames.clone();
+    let stream = dev
+        .build_input_stream_raw(
+            cfg,
+            format,
+            move |data: &cpal::Data, _| {
+                cb_frames.fetch_add(data.len() as u32, Ordering::Relaxed);
+            },
+            |_| {},
+            Some(Duration::from_secs(2)),
+        )
+        .map_err(|e| format!("probe stream build: {e}"))?;
+    stream.play().map_err(|e| format!("probe stream play: {e}"))?;
+    std::thread::sleep(Duration::from_millis(300));
+    drop(stream);
+    let n = frames.load(Ordering::Relaxed);
+    log::info!(
+        "tinydict: microphone probe: {rate} Hz, {channels} ch, {format:?}, frames={n}"
+    );
+    if n == 0 {
+        log::warn!(
+            "tinydict: microphone probe: no frames in 300 ms — microphone \
+             permission may be denied"
+        );
+    }
+    Ok(())
+}
+
 /// Record until `stop` or `max_secs`. Returns (16 kHz mono f32, native rate).
 ///
 /// Device errors during recording (switching/disconnecting) are handled

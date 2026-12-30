@@ -10,6 +10,7 @@ pub mod bundle;
 pub mod config;
 pub mod engine;
 pub mod inject;
+pub mod permissions;
 pub mod resample;
 pub mod trigger;
 pub mod wakeword;

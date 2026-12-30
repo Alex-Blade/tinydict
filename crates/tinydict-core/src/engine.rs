@@ -177,6 +177,15 @@ fn worker(opts: EngineOpts, cmd_rx: Receiver<EngineCmd>, status_tx: Sender<Engin
 
     w.set_state(EngineState::PreparingModels);
     w.load_config_and_models();
+    // Ask for every macOS permission (Accessibility, Input Monitoring,
+    // Microphone) now, before the trigger is installed — not on first
+    // hotkey/recording. No-op on other platforms.
+    let mic = if w.cfg.mic_device.trim().is_empty() {
+        None
+    } else {
+        Some(w.cfg.mic_device.as_str())
+    };
+    crate::permissions::request_all_at_startup(mic);
     w.install_trigger();
     // Models are loaded (the error — in last_error): switch to Idle. Otherwise
     // the PreparingModels state is forever, and the trigger/toggle are ignored.
