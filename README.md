@@ -65,6 +65,13 @@ use instead) and built-in diagnostics. In brief: Windows — `cargo-xwin`
 [`scripts/build-macos.sh`](scripts/build-macos.sh); what is needed for signing —
 in [`SIGNING.md`](SIGNING.md).
 
+**macOS without signing:** on a Mac, [`scripts/build-local-macos.sh`](scripts/build-local-macos.sh)
+installs the toolchain (Xcode CLT, Rust, Tauri CLI), fetches the models and
+builds the `.app` locally. A locally compiled binary gets no
+`com.apple.quarantine`, so it opens without Developer ID signing — the free
+alternative to the $99/year Apple Developer Program for users who build from
+source. It needs the source tree next to it; ship it with the sources.
+
 Linux dependencies for Tauri (Debian/Ubuntu):
 
 ```sh
@@ -153,6 +160,24 @@ with author captions; Shukshin "Охота жить", professional reading):
 Key names are Windows VK names (`RControl`, `RShift`, `RWin`, …) on Windows and
 macOS keycode names (`RCommand`, `RShift`, …) on macOS; the tables are in `config.rs`.
 Reserved system combinations (Alt+Space, Cmd+Space, Cmd+Shift+Space) are rejected.
+
+On macOS, double-tap / hold need **Accessibility** (or Input Monitoring) in
+System Settings → Privacy & Security — `CGEventTapCreate` returns NULL without
+it. The app retries every 2 s and picks the grant up without a restart; combo
+mode (Carbon) needs no permission. Double-tapping Fn/Globe, Command or
+Control is a built-in macOS Dictation shortcut, and a listen-only tap
+cannot suppress it. So on macOS the default trigger is **Hold** on
+RCommand (a single press never triggers Dictation), and double-tap on
+Fn/Command/Control is rejected in `trigger_spec` — the engine falls back
+to Hold and reports the conflict. (The orange microphone pill in the menu
+bar is just macOS's "an app is using the microphone" indicator — it
+appears for TinyDict itself, not only for system Dictation.)
+
+The tray icon itself can silently vanish on macOS (Tauri bug #12060,
+frequent `set_icon`/`set_menu` calls destroy the `NSStatusItem`): the
+shell only touches the native tray when the engine state actually
+changes, uses coloured (non-template) icons, and recreates the tray on
+`Reopen` or on a failed update.
 
 ## Cross-checking from Linux
 

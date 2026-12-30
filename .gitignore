@@ -17,3 +17,6 @@ scripts/espeak-gen/target/
 # diagnostic audio dumps (TINYDICT_DUMP_AUDIO) and ad-hoc mic test recordings
 capture-*.wav
 steam-mic/
+# local macOS debugging artifacts / ad-hoc release zips
+/macos-logs/
+tinydict.zip
