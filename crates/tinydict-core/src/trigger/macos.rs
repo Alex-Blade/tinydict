@@ -251,6 +251,7 @@ unsafe extern "C" fn tap_callback(
             return event;
         }
         let keycode = CGEventGetIntegerValueField(event, CG_EVENT_FIELD_KEYBOARD_KEYCODE) as u32;
+        let on_event = st.on_event.clone();
         if event_type == CG_EVENT_TYPE_FLAGS_CHANGED {
             for b in &mut st.bindings {
                 if !b.flags_based || b.keycode != keycode { continue; }
@@ -258,8 +259,8 @@ unsafe extern "C" fn tap_callback(
                 let down_edge = down && !b.flag_was_down;
                 let up_edge = !down && b.flag_was_down;
                 b.flag_was_down = down;
-                if down_edge { log::info!("tinydict: tap: flagsChanged down keycode={keycode:#X} listen={}", b.listen); handle_press(st, b); }
-                else if up_edge { log::info!("tinydict: tap: flagsChanged up keycode={keycode:#X}"); handle_release(st, b); }
+                if down_edge { log::info!("tinydict: tap: flagsChanged down keycode={keycode:#X} listen={}", b.listen); handle_press(&on_event, b); }
+                else if up_edge { log::info!("tinydict: tap: flagsChanged up keycode={keycode:#X}"); handle_release(&on_event, b); }
             }
             return event;
         }
@@ -267,10 +268,10 @@ unsafe extern "C" fn tap_callback(
             if b.flags_based || b.keycode != keycode { continue; }
             match event_type {
                 CG_EVENT_TYPE_KEY_DOWN => {
-                    if !b.is_down { b.is_down = true; log::info!("tinydict: tap: keyDown keycode={keycode:#X} listen={}", b.listen); handle_press(st, b); }
+                    if !b.is_down { b.is_down = true; log::info!("tinydict: tap: keyDown keycode={keycode:#X} listen={}", b.listen); handle_press(&on_event, b); }
                 }
                 CG_EVENT_TYPE_KEY_UP => {
-                    if b.is_down { b.is_down = false; log::info!("tinydict: tap: keyUp keycode={keycode:#X}"); handle_release(st, b); }
+                    if b.is_down { b.is_down = false; log::info!("tinydict: tap: keyUp keycode={keycode:#X}"); handle_release(&on_event, b); }
                 }
                 _ => {}
             }
@@ -279,20 +280,20 @@ unsafe extern "C" fn tap_callback(
     }
 }
 
-fn handle_press(st: &mut CallbackState, b: &mut BindingState) {
+fn handle_press(on_event: &Arc<dyn Fn(TriggerEvent) + Send + Sync>, b: &mut BindingState) {
     match b.kind {
-        BindingKind::Hold => (st.on_event)(TriggerEvent::HoldStart),
-        BindingKind::KeyPress => (st.on_event)(TriggerEvent::ListenToggle),
+        BindingKind::Hold => on_event(TriggerEvent::HoldStart),
+        BindingKind::KeyPress => on_event(TriggerEvent::ListenToggle),
         BindingKind::DoubleTap => {
             if b.detector.on_key_down(std::time::Instant::now()) {
-                (st.on_event)(if b.listen { TriggerEvent::ListenToggle } else { TriggerEvent::DoubleTap });
+                on_event(if b.listen { TriggerEvent::ListenToggle } else { TriggerEvent::DoubleTap });
             }
         }
     }
 }
 
-fn handle_release(st: &mut CallbackState, b: &mut BindingState) {
-    if b.kind == BindingKind::Hold { (st.on_event)(TriggerEvent::HoldEnd); }
+fn handle_release(on_event: &Arc<dyn Fn(TriggerEvent) + Send + Sync>, b: &mut BindingState) {
+    if b.kind == BindingKind::Hold { on_event(TriggerEvent::HoldEnd); }
 }
 
 unsafe extern "C" fn carbon_handler(

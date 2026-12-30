@@ -210,6 +210,7 @@ trait TriggerInner: Send {
 ///
 /// Counts only "clean" presses: the key must be released between
 /// presses (auto-repeat is ignored — see the hook wrapper).
+#[derive(Clone)]
 pub struct DoubleTapDetector {
     window: std::time::Duration,
     last_down: Option<std::time::Instant>,
