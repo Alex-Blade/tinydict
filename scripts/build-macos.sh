@@ -30,6 +30,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 UNIVERSAL="${UNIVERSAL:-1}"
+# TARGET=x86_64-apple-darwin (or aarch64-apple-darwin): build only that
+# arch instead of both. Used by build-local-macos.sh on a native Mac.
+TARGET="${TARGET:-}"
 SIGN="${SIGN:-0}"
 IDENTITY="${IDENTITY:-}"
 OUT="$ROOT/dist"
@@ -84,7 +87,9 @@ build_one() { # $1: target (universal-apple-darwin | x86_64-apple-darwin | aarch
 
 mkdir -p "$OUT"
 
-if [ "$UNIVERSAL" = "1" ]; then
+if [ -n "$TARGET" ]; then
+  build_one "$TARGET"
+elif [ "$UNIVERSAL" = "1" ]; then
   build_one universal-apple-darwin
 else
   build_one x86_64-apple-darwin
@@ -106,7 +111,10 @@ copy_artifacts() { # $1: target directory (e.g. universal-apple-darwin)
   [ -z "$dmg" ] && [ -z "$app" ] && echo "  (no artifacts found in $tdir)" >&2
 }
 
-if [ "$UNIVERSAL" = "1" ]; then
+if [ -n "$TARGET" ]; then
+  echo "Artifacts ($TARGET):"
+  copy_artifacts "$TARGET"
+elif [ "$UNIVERSAL" = "1" ]; then
   echo "Artifacts (universal):"
   copy_artifacts universal-apple-darwin
 else

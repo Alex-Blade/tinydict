@@ -48,12 +48,13 @@ jobs:
             librsvg2-dev libxdo-dev libasound2-dev libssl-dev \
             curl wget file
 
-      # No model fetch here: tests run without the `embedded-models`
-      # feature, so models/ is never read. Fetching ~40 MB and building
-      # espeak-data on every test run was pure overhead.
-
+      # No model fetch here: the tests live in crates/* and run without
+      # the `embedded-models` feature, so models/ is never read. The
+      # src-tauri package has no tests, but its Tauri build script still
+      # validates bundle resources — exclude it so `cargo test` does not
+      # fail with "resource path `../models/...` doesn't exist".
       - name: cargo test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --exclude tinydict
 
   bundle:
     # Release builds are only needed on main (and manual runs): PRs get

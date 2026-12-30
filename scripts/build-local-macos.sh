@@ -297,7 +297,14 @@ log "pre-existing state recorded (target/: ${TARGET_BEFORE}, dist/ files: $(prin
 
 # ------------------------------------------------------------------ build
 step "Building TinyDict (UNIVERSAL=$UNIVERSAL)"
-UNIVERSAL="$UNIVERSAL" bash "$ROOT/scripts/build-macos.sh"
+if [ "$UNIVERSAL" = "1" ]; then
+  UNIVERSAL=1 bash "$ROOT/scripts/build-macos.sh"
+else
+  # Native Mac: build only the host arch. (build-macos.sh with
+  # UNIVERSAL=0 would otherwise build both arches and discard one.)
+  HOST="$(rustc -vV | awk '/^host:/ {print $2}')"
+  UNIVERSAL=0 TARGET="$HOST" bash "$ROOT/scripts/build-macos.sh"
+fi
 ok "build finished."
 
 APP=""
