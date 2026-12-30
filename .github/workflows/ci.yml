@@ -39,6 +39,10 @@ jobs:
         shell: bash
         run: bash scripts/fetch-models.sh
 
+      - name: Build espeak-ng data (wake-word phonetics)
+        shell: bash
+        run: bash scripts/fetch-espeak-data.sh
+
       - name: cargo test
         run: cargo test --workspace
 
@@ -69,6 +73,10 @@ jobs:
       - name: Fetch models
         shell: bash
         run: bash scripts/fetch-models.sh
+
+      - name: Build espeak-ng data (wake-word phonetics)
+        shell: bash
+        run: bash scripts/fetch-espeak-data.sh
 
       - name: Tauri bundle
         uses: tauri-apps/tauri-action@v0

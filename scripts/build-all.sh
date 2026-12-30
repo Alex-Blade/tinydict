@@ -58,6 +58,12 @@ if [ "$SKIP_MODELS" != "1" ]; then
   else
     echo "==> Models already present in models/"
   fi
+  # espeak-data.tgz is not a download: it is built by scripts/espeak-gen
+  # (tauri.conf.json bundles it as a resource, so every build needs it).
+  if [ ! -f "$ROOT/models/espeak-data.tgz" ]; then
+    echo "==> Building espeak-ng data (scripts/fetch-espeak-data.sh)"
+    bash "$ROOT/scripts/fetch-espeak-data.sh"
+  fi
 fi
 
 # ---------------------------------------------------------------- 1. linux
