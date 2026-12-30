@@ -10,6 +10,7 @@
 *.log
 /dist/
 /release/
+/third_party/
 /dumps/
 *.dmp
 scripts/espeak-gen/target/

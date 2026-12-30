@@ -50,6 +50,22 @@ for arch in x86_64 aarch64; do
   echo "  -> TinyDict_${VERSION}_${arch}.zip  (macOS $arch)"
 done
 
+# ---- Windows dependency: WebView2 runtime installer.
+# The portable exe needs the WebView2 runtime, which is not present on every
+# Windows machine. Microsoft's Evergreen Bootstrapper is a tiny (~2 MB)
+# redistributable stub that installs the latest runtime (needs internet).
+# Cached in third_party/webview2/ (gitignored); downloaded on first use.
+WV2_DIR="$ROOT/third_party/webview2"
+WV2="$WV2_DIR/MicrosoftEdgeWebview2Setup.exe"
+if [ ! -s "$WV2" ]; then
+  echo "==> Fetching WebView2 Evergreen Bootstrapper"
+  mkdir -p "$WV2_DIR"
+  curl -sSL --fail -o "$WV2" "https://go.microsoft.com/fwlink/p/?LinkId=2124703" \
+    || { echo "WebView2 bootstrapper download failed - see https://developer.microsoft.com/en-us/microsoft-edge/webview2/" >&2; exit 1; }
+fi
+cp "$WV2" "$REL/"
+echo "  -> MicrosoftEdgeWebview2Setup.exe  (WebView2 runtime installer, Windows)"
+
 echo ""
 echo "Release files in $REL:"
 ls -lh "$REL"
