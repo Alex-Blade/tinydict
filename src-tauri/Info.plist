@@ -10,11 +10,12 @@
        ever arrives and no mic indicator appears. -->
   <key>NSMicrophoneUsageDescription</key>
   <string>TinyDict records audio from the microphone for offline speech recognition.</string>
-  <!-- Deliberately NO LSUIElement: with it the app has no Dock icon and
-       Tauri never sees RunEvent::Reopen, so a vanished NSStatusItem
-       (tauri#12060, most often while the wake-word listener holds the
-       mic) could not be recovered by clicking the Dock. A Dock icon is
-       the fallback entry point; the CGEventTap/Carbon trigger and the
-       engine run on their own threads/run loops regardless of focus. -->
+  <!-- LSUIElement: no Dock icon — TinyDict is a menu-bar-only app.
+       Recovery for a vanished NSStatusItem (tauri#12060) no longer
+       relies on Dock Reopen: `update_tray` recreates the tray on a
+       failed apply, and the settings window (reached via the tray
+       menu, or the `toggle_listening` command) can exit Listening. -->
+  <key>LSUIElement</key>
+  <true/>
 </dict>
 </plist>
