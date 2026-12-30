@@ -12,6 +12,34 @@ use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::resample::{downmix_to_mono, resample};
+use crate::wav;
+
+/// Diagnostic: when `TINYDICT_DUMP_AUDIO` is set to a directory, write the raw
+/// captured mono buffer (native rate, before resampling) to a WAV there. Lets us
+/// inspect what the input device actually delivered when a transcript is garbage.
+fn dump_captured_audio(samples: &[f32], rate: u32) {
+    let Ok(dir) = std::env::var("TINYDICT_DUMP_AUDIO") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    if std::fs::create_dir_all(&dir).is_err() {
+        log::warn!("tinydict: audio dump: cannot create {dir:?}");
+        return;
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("capture-{ms}-{rate}hz.wav"));
+    match wav::write_wav(&path, samples, rate) {
+        Ok(()) => log::info!(
+            "tinydict: dumped captured audio ({:.2} s @ {rate} Hz, rms/peak below) to {}",
+            samples.len() as f64 / f64::from(rate),
+            path.display()
+        ),
+        Err(e) => log::warn!("tinydict: audio dump failed: {e}"),
+    }
+}
 
 /// Short info about a microphone for the list in settings.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -252,6 +280,9 @@ pub fn record(params: RecordParams) -> Result<(Vec<f32>, u32), String> {
     if raw.is_empty() {
         return Err(fatal.unwrap_or_else(|| "no audio captured".to_string()));
     }
+
+    // Diagnostic dump of the raw capture (opt-in via TINYDICT_DUMP_AUDIO).
+    dump_captured_audio(&raw, native_rate);
 
     let mono = downmix_to_mono(&raw, channels as usize);
     let samples = if native_rate != 16_000 {
