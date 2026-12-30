@@ -9,6 +9,7 @@
 /models/*.tpar
 *.log
 /dist/
+/release/
 /dumps/
 *.dmp
 scripts/espeak-gen/target/

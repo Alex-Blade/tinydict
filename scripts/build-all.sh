@@ -93,27 +93,27 @@ build_windows() {
 
   ensure_targets x86_64-pc-windows-msvc
 
-  echo "==> [windows] cargo xwin build (MSVC, static CRT)"
+  echo "==> [windows] cargo xwin build (MSVC, static CRT, embedded models)"
   ( cd "$ROOT/src-tauri" \
     && XWIN_ARCH=x86_64 RUSTFLAGS="-C target-feature=+crt-static" \
-       cargo xwin build -p tinydict --release --target x86_64-pc-windows-msvc )
+       cargo xwin build -p tinydict --release --target x86_64-pc-windows-msvc \
+       --features embedded-models )
+  # Copy the self-contained portable exe right away. The models are embedded
+  # (embedded-models feature), so this single file is the whole Windows
+  # release. Done before bundling in case the bundler recompiles the binary.
+  local exe="$ROOT/target/x86_64-pc-windows-msvc/release/tinydict.exe"
+  [ -e "$exe" ] && cp "$exe" "$OUT/TinyDict_${VERSION}_x64.exe" \
+    && echo "  -> $OUT/TinyDict_${VERSION}_x64.exe (self-contained)"
   echo "==> [windows] cargo tauri bundle"
-  ( cd "$ROOT/src-tauri" && "${TAURI[@]}" bundle -t x86_64-pc-windows-msvc )
+  ( cd "$ROOT/src-tauri" && "${TAURI[@]}" bundle -t x86_64-pc-windows-msvc --features embedded-models )
 
   local bdir="$ROOT/target/x86_64-pc-windows-msvc/release/bundle"
   local f
   for f in "$bdir"/nsis/*setup*.exe "$bdir"/msi/*.msi; do
     [ -e "$f" ] && cp "$f" "$OUT/" && echo "  -> $OUT/$(basename "$f")"
   done
-  local exe="$ROOT/target/x86_64-pc-windows-msvc/release/tinydict.exe"
-  [ -e "$exe" ] && cp "$exe" "$OUT/TinyDict_${VERSION}_x64.exe" \
-    && echo "  -> $OUT/TinyDict_${VERSION}_x64.exe"
-  # The portable exe resolves resource_dir to its own folder, so the models and
-  # the espeak data must sit beside it (the NSIS installer bundles them instead).
-  local m
-  for m in "$ROOT"/models/*.gz "$ROOT"/models/espeak-data.tgz; do
-    [ -e "$m" ] && cp "$m" "$OUT/" && echo "  -> $OUT/$(basename "$m")"
-  done
+  # No model files copied beside the portable exe: with embedded-models the
+  # models live inside the binary, so the exe is one self-contained file.
 }
 
 # ---------------------------------------------------------------- 3. macos
