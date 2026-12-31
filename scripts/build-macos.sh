@@ -108,8 +108,11 @@ fi
 copy_artifacts() { # $1: target directory (e.g. universal-apple-darwin)
   local tdir="$ROOT/target/$1/release/bundle"
   local dmg app
-  dmg="$(find "$tdir/dmg" -maxdepth 1 -name '*.dmg' 2>/dev/null | head -1)"
-  app="$(find "$tdir/macos" -maxdepth 1 -name '*.app' 2>/dev/null | head -1)"
+  # `|| true`: find returns 1 when $tdir/dmg (or macos) does not exist, and
+  # with `set -euo pipefail` the assignment would abort the script here —
+  # right after "Artifacts:", before any copy. Missing dmg is not fatal.
+  dmg="$(find "$tdir/dmg" -maxdepth 1 -name '*.dmg' 2>/dev/null | head -1 || true)"
+  app="$(find "$tdir/macos" -maxdepth 1 -name '*.app' 2>/dev/null | head -1 || true)"
   [ -n "$dmg" ] && cp "$dmg" "$OUT/" && echo "  → $OUT/$(basename "$dmg")"
   if [ -n "$app" ]; then
     rm -rf "$OUT/$(basename "$app")"
