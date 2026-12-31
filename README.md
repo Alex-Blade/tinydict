@@ -6,13 +6,6 @@ model, en/ru/uk) → text injection into the active field. Audio never leaves yo
 
 Full plan — in [`tinydict-plan.md`](tinydict-plan.md).
 
-<table>
-  <tr>
-    <td><img src="docs/screenshots/settings-light.png" alt="TinyDict settings window (light theme)" width="270"></td>
-    <td><img src="docs/screenshots/settings-dark.png" alt="TinyDict settings window (dark theme, recording)" width="270"></td>
-  </tr>
-</table>
-
 ## Your tray STT
 
 TinyDict lives in the tray — the icon shows what it is doing right now:
@@ -191,6 +184,19 @@ frequent `set_icon`/`set_menu` calls destroy the `NSStatusItem`): the
 shell only touches the native tray when the engine state actually
 changes, uses coloured (non-template) icons, and recreates the tray on
 `Reopen` or on a failed update.
+
+## Settings
+
+The settings window (Tauri + vanilla JS, no bundler) edits the same JSON
+config shown above, with hot reload — no restart needed. It follows the
+system light/dark theme:
+
+<table>
+  <tr>
+    <td><img src="docs/screenshots/settings-light.png" alt="TinyDict settings window (light theme)" width="270"></td>
+    <td><img src="docs/screenshots/settings-dark.png" alt="TinyDict settings window (dark theme, recording)" width="270"></td>
+  </tr>
+</table>
 
 ## Cross-checking from Linux
 
