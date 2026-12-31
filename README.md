@@ -13,6 +13,12 @@ Full plan — in [`tinydict-plan.md`](tinydict-plan.md).
   </tr>
 </table>
 
+## Your tray STT
+
+TinyDict lives in the tray — the icon shows what it is doing right now:
+
+![TinyDict tray icon switching between Ready, Listening, Recording and Processing](docs/screenshots/tray-statuses.gif)
+
 ## Features
 
 - **Trigger**: double press of a rare key (Right Ctrl / Right Cmd by default),
