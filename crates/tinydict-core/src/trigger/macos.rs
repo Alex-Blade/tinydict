@@ -464,8 +464,9 @@ impl TriggerInner for MacosTrigger {
                 if st.generation == generation { *guard = None; }
             }
         }
-        let port = self.stop.hook.load(Ordering::Acquire);
-        if !port.is_null() { unsafe { CFMachPortInvalidate(port as *mut c_void); } }
+        // request_stop invalidates the hook/runloop/handlers exactly once
+        // (it nulls each slot after use); invalidating here first would
+        // double-invalidate the same mach port.
         request_stop(&self.stop);
     }
 }

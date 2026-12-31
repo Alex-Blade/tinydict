@@ -150,6 +150,7 @@ fn platform_request_stop(state: &StopState) {
 /// A running trigger. Stops on drop (the platform thread terminates).
 pub struct Trigger {
     stop: std::sync::Arc<StopState>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Trigger {
@@ -168,17 +169,29 @@ impl Trigger {
         let stop_thread = stop.clone();
         let on_event = std::sync::Arc::new(on_event);
         let mut inner = platform_trigger(bindings, on_event, stop_thread);
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("tinydict-trigger".into())
             .spawn(move || inner.run())
             .expect("spawn trigger thread");
-        Self { stop }
+        Self {
+            stop,
+            handle: Some(handle),
+        }
     }
 }
 
 impl Drop for Trigger {
     fn drop(&mut self) {
+        // Stop, then wait for the platform thread to actually exit before
+        // the next trigger is spawned. Without the join, a reload
+        // (e.g. a language switch) can leave the old tap thread and the
+        // new one running at the same time: both write the shared
+        // callback state, events fire twice, and a double start_recording
+        // crashes the next recording.
         self.stop.request_stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -260,6 +273,15 @@ mod tests {
         let t0 = std::time::Instant::now();
         assert!(!d.on_key_down(t0));
         assert!(!d.on_key_down(t0 + std::time::Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn trigger_drop_joins_platform_thread() {
+        // Dropping a Trigger must wait for its thread: a reload that
+        // spawns the next trigger before the old one exits lets both
+        // threads own the platform hook at once.
+        let trigger = Trigger::spawn(Vec::new(), |_| {});
+        drop(trigger); // must return (thread joined), not hang or panic
     }
 
     #[test]

@@ -537,6 +537,15 @@ impl Worker {
     /// so the stop-by-voice monitor is **not** started — an accidental stop
     /// phrase spoken while the key is still held must not cut it short.
     fn start_recording(&mut self, wake_preroll: Option<(Vec<f32>, u32)>, hold: bool) {
+        // A second start while a recording/processing is already running
+        // (e.g. a duplicated trigger event) would spawn a second record
+        // thread and overwrite record_stop, corrupting the flow.
+        if matches!(
+            self.state,
+            EngineState::Recording | EngineState::Processing | EngineState::Injecting
+        ) {
+            return;
+        }
         if self.asr.is_none() {
             self.last_error = Some("models not loaded — recording unavailable".into());
             self.set_state(self.state); // resend the error into the status
