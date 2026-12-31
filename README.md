@@ -6,6 +6,13 @@ model, en/ru/uk) → text injection into the active field. Audio never leaves yo
 
 Full plan — in [`tinydict-plan.md`](tinydict-plan.md).
 
+<table>
+  <tr>
+    <td><img src="docs/screenshots/settings-light.png" alt="TinyDict settings window (light theme)" width="270"></td>
+    <td><img src="docs/screenshots/settings-dark.png" alt="TinyDict settings window (dark theme, recording)" width="270"></td>
+  </tr>
+</table>
+
 ## Features
 
 - **Trigger**: double press of a rare key (Right Ctrl / Right Cmd by default),
