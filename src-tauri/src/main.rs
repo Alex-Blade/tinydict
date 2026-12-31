@@ -400,6 +400,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // assert the main queue and trap (SIGTRAP) when called from the
     // engine thread. Dispatch to the main thread and wait for the result.
     let main_handle = app.handle().clone();
+    let main_handle_delete = main_handle.clone();
     let engine = engine::spawn(
         engine::EngineOpts {
             config_path: config_path.clone(),
@@ -416,6 +417,21 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 match rx.recv() {
                     Ok(res) => res,
                     Err(_) => Err("main thread dropped injection result".to_string()),
+                }
+            })),
+            // Word deletion uses the same main-thread dispatch: enigo key
+            // sends trap on the engine thread on macOS.
+            delete_words: Some(std::sync::Arc::new(move |count: usize, combo: tinydict_core::trigger::Combo| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let handle = main_handle_delete.clone();
+                if let Err(e) = handle.run_on_main_thread(move || {
+                    let _ = tx.send(tinydict_core::inject::delete_words(count, &combo));
+                }) {
+                    return Err(format!("dispatch delete-words to main thread: {e}"));
+                }
+                match rx.recv() {
+                    Ok(res) => res,
+                    Err(_) => Err("main thread dropped delete-words result".to_string()),
                 }
             })),
         },

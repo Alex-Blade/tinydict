@@ -13,6 +13,7 @@
 //!                                                Session → matcher; CPU/RTF)
 //!   tinydict-harness wakeword-live [--phrase P] [--secs N]
 //!                                              — real listener on the microphone
+//!   tinydict-harness delete N [--combo C]     — delete N words (bench/manual)
 //!
 //! On Linux/macOS without audio devices, record/transcribe work via --file.
 
@@ -38,6 +39,7 @@ fn main() {
         "engine" => cmd_engine(rest),
         "wakeword" => cmd_wakeword(rest),
         "wakeword-live" => cmd_wakeword_live(rest),
+        "delete" => cmd_delete(rest),
         other => {
             eprintln!("unknown command: {other}");
             std::process::exit(2);
@@ -211,6 +213,55 @@ fn cmd_type(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_delete(args: &[String]) -> Result<(), String> {
+    let mut count: Option<usize> = None;
+    let mut combo_str = String::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--combo" => {
+                combo_str = args.get(i + 1).cloned().ok_or("--combo needs a value")?;
+                i += 1;
+            }
+            v => {
+                count = Some(v.parse().map_err(|_| format!("bad count: {v}"))?);
+            }
+        }
+        i += 1;
+    }
+    let count = count.ok_or("usage: delete N [--combo C]")?;
+    let combo = if combo_str.trim().is_empty() {
+        tinydict_core::config::DeleteWordsConfig::default()
+            .combo()
+            .map_err(|e| format!("platform default combo: {e}"))?
+    } else {
+        tinydict_core::config::parse_combo(&combo_str)
+            .ok_or_else(|| format!("cannot parse combo: {combo_str}"))?
+    };
+    let t0 = std::time::Instant::now();
+    inject::delete_words(count, &combo)?;
+    println!(
+        "deleted {count} word(s) via {combo_str:?} in {:.3} s ({:.3} s/word)",
+        t0.elapsed().as_secs_f64(),
+        if count > 0 { t0.elapsed().as_secs_f64() / count as f64 } else { 0.0 }
+    );
+    Ok(())
+}
+
+/// Resident set size in KiB (Linux /proc/self/status); None elsewhere.
+fn rss_kib() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                return rest.split_whitespace().next()?.parse().ok();
+            }
+        }
+    }
+    None
+}
+
 fn cmd_engine(args: &[String]) -> Result<(), String> {
     let mut config_path = std::env::temp_dir().join("tinydict-harness-config.json");
     let mut models_dir = PathBuf::from("models");
@@ -237,6 +288,7 @@ fn cmd_engine(args: &[String]) -> Result<(), String> {
             resource_dir: models_dir,
             app_data_dir: work_dir.clone(),
             inject: None,
+            delete_words: None,
         },
         status_tx,
     );
@@ -346,6 +398,8 @@ fn cmd_wakeword(args: &[String]) -> Result<(), String> {
     let mut fast = false; // feed faster than real time (default: real-time pace)
     let mut all_langs = false; // session over all model languages (default: by phrase script)
     let mut session_lang_override: Option<String> = None;
+    let mut delete_template: Option<String> = None;
+    let mut delete_max: usize = 20;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -410,6 +464,19 @@ fn cmd_wakeword(args: &[String]) -> Result<(), String> {
                 );
                 i += 1;
             }
+            "--delete-template" => {
+                delete_template = Some(
+                    args.get(i + 1).cloned().ok_or("--delete-template needs a value")?,
+                );
+                i += 1;
+            }
+            "--delete-max" => {
+                delete_max = args
+                    .get(i + 1)
+                    .and_then(|v| v.parse().ok())
+                    .ok_or("--delete-max needs a number")?;
+                i += 1;
+            }
             v => return Err(format!("unknown arg: {v}")),
         }
         i += 1;
@@ -457,6 +524,7 @@ fn cmd_wakeword(args: &[String]) -> Result<(), String> {
     println!("langs: {langs:?}");
 
     let cpu0 = cpu_secs();
+    let rss0 = rss_kib();
     // Session languages: estimated from the phrase's script, exactly like the
     // engine's listener (multi-language sessions mis-pick on short utterances
     // and cost an extra full-context pass per language).
@@ -464,6 +532,17 @@ fn cmd_wakeword(args: &[String]) -> Result<(), String> {
         vec![l]
     } else if all_langs {
         langs.clone()
+    } else if let Some(t) = &delete_template {
+        // Union of wake-phrase and delete-template scripts (like the engine's
+        // listening_langs): the cost of cross-script templates is the
+        // load-test scenario C.
+        let mut union = wakeword::estimate_langs(&phrase, &langs);
+        for l in wakeword::estimate_langs(&t.replace("{n}", " "), &langs) {
+            if !union.iter().any(|x| *x == l) {
+                union.push(l);
+            }
+        }
+        union
     } else {
         wakeword::estimate_langs(&phrase, &langs)
     };
@@ -485,6 +564,16 @@ fn cmd_wakeword(args: &[String]) -> Result<(), String> {
         };
         wakeword::WakeMatcher::new(wakeword::MatchKind::Wake, &phrase, phonetic, &dir)
             .map_err(|e| format!("matcher: {e}"))?
+    };
+    let mut delete_matcher = match &delete_template {
+        Some(t) => match wakeword::DeleteWordsMatcher::new(t, delete_max) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                eprintln!("delete matcher disabled: {e}");
+                None
+            }
+        },
+        None => None,
     };
     let mut stop_matcher = if stop.trim().is_empty() {
         None
@@ -525,6 +614,16 @@ fn cmd_wakeword(args: &[String]) -> Result<(), String> {
                         ci,
                         texts
                     );
+                    // Delete first (Commit only), like the production
+                    // listener: a delete command must not start a recording.
+                    if let Some(dm) = delete_matcher.as_mut() {
+                        if let Some(n) = dm.feed(&words) {
+                            println!("[DELETE n={n}]");
+                            hits.push(((ci as f64 + 1.0) * chunk_secs, "DELETE"));
+                            dm.reset();
+                            matcher.reset();
+                        }
+                    }
                     if !wake_detected && matcher.feed(&words) {
                         hits.push(((ci as f64 + 1.0) * chunk_secs, "WAKE"));
                         wake_detected = true;
@@ -591,6 +690,9 @@ fn cmd_wakeword(args: &[String]) -> Result<(), String> {
         decode_wall / audio_secs
     );
     println!("cpu time:     {cpu:.2} s  ({:.2} cpu-s per audio-s)", cpu / audio_secs);
+    if let (Some(a), Some(b)) = (rss0, rss_kib()) {
+        println!("rss:          {a} KiB → {b} KiB (Δ {} KiB)", b as i64 - a as i64);
+    }
     println!("commits:      {} (last: {:?})", last_commit_words.len(), last_commit_words);
     if hits.is_empty() {
         println!("matches:      NONE — phrase was not detected");
@@ -690,11 +792,16 @@ fn cmd_wakeword_live(args: &[String]) -> Result<(), String> {
             phrase: phrase.clone(),
             phonetic: phonetic && dir.as_path() != std::path::Path::new(""),
             espeak_data_dir: dir,
+            delete_template: None,
+            delete_max_words: 20,
         },
         move |ev| match ev {
             wakeword::ListenerEvent::Wake { .. } => {
                 println!("[wake] phrase detected!");
                 woke2.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            wakeword::ListenerEvent::DeleteWords { count } => {
+                println!("[delete-words] n={count}");
             }
             wakeword::ListenerEvent::Failed(e) => {
                 eprintln!("[listener failed] {e}");

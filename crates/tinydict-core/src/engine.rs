@@ -14,8 +14,8 @@ use crate::asr::AsrEngine;
 use crate::audio;
 use crate::bundle::{self, ModelPaths};
 use crate::config::{Config, Injection};
-use crate::inject::inject;
-use crate::trigger::{Trigger, TriggerBinding, TriggerEvent};
+use crate::inject::{delete_words, inject};
+use crate::trigger::{Combo, Trigger, TriggerBinding, TriggerEvent};
 use crate::wakeword::{self, ListenerEvent};
 
 /// Current engine state (for the tray icon / tooltip).
@@ -84,6 +84,11 @@ pub struct EngineOpts {
     /// dispatches to the main thread and waits for the result. `None` →
     /// inject directly on the engine thread (harness / non-macOS).
     pub inject: Option<std::sync::Arc<dyn Fn(String, Injection) -> Result<(), String> + Send + Sync>>,
+    /// Word deletion ("delete m words"), if the host needs it on a specific
+    /// thread. Same main-thread reason as [`EngineOpts::inject`]: on macOS
+    /// enigo key sends from the engine thread trap. `None` → delete directly
+    /// on the engine thread (harness / non-macOS).
+    pub delete_words: Option<std::sync::Arc<dyn Fn(usize, Combo) -> Result<(), String> + Send + Sync>>,
 }
 
 /// Engine handle: sends commands; stops on drop.
@@ -314,6 +319,26 @@ impl Worker {
         wakeword::estimate_langs(phrase, &all)
     }
 
+    /// Listening-session languages: union of the wake phrase estimate and
+    /// the delete-words template estimate. A wake phrase in one script and a
+    /// template in another (e.g. wake "hey dict", template "удали {n} слов")
+    /// must both be recognized, so the session covers both scripts. This is
+    /// the main CPU cost of the delete feature when scripts differ: each
+    /// extra language is one more decode pass (measured in the devlog
+    /// load test, scenario C).
+    fn listening_langs(&self) -> Vec<String> {
+        let mut langs = self.listener_langs_for(&self.cfg.wake_word.phrase);
+        if self.cfg.delete_words.enabled {
+            let template = self.cfg.delete_words.template.replace("{n}", " ");
+            for l in self.listener_langs_for(&template) {
+                if !langs.iter().any(|x| *x == l) {
+                    langs.push(l);
+                }
+            }
+        }
+        langs
+    }
+
     fn on_toggle_listening(&mut self) {
         match self.state {
             EngineState::Listening => {
@@ -346,16 +371,31 @@ impl Worker {
             self.set_state(EngineState::Idle);
             return;
         };
+        // Delete-words template: validated here so a bad template only
+        // disables the command (the listener still starts for the wake word).
+        let delete_template = if self.cfg.delete_words.enabled {
+            match wakeword::DeleteTemplate::from_template(&self.cfg.delete_words.template) {
+                Ok(_) => Some(self.cfg.delete_words.template.clone()),
+                Err(e) => {
+                    log::warn!("tinydict: delete-words disabled: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let opts = wakeword::ListenerOpts {
             device: if self.cfg.mic_device.trim().is_empty() {
                 None
             } else {
                 Some(self.cfg.mic_device.clone())
             },
-            langs: self.listener_langs_for(&phrase),
+            langs: self.listening_langs(),
             phrase,
             phonetic: self.cfg.wake_word.phonetic && self.espeak_data.is_some(),
             espeak_data_dir: self.espeak_data.clone().unwrap_or_else(std::env::temp_dir),
+            delete_template,
+            delete_max_words: self.cfg.delete_words.max_words,
         };
         let tx = self.msg_tx.clone();
         self.listener = Some(wakeword::Listener::spawn(asr, opts, move |ev| {
@@ -395,6 +435,33 @@ impl Worker {
         text
     }
 
+    /// Delete `count` words with the configured combination, falling back
+    /// to `fallbackCombo` only when sending the primary one fails.
+    fn do_delete_words(&mut self, count: usize) -> Result<(), String> {
+        let combo = self
+            .cfg
+            .delete_words
+            .combo()
+            .map_err(|e| format!("delete-words combo: {e}"))?;
+        let run = |combo: &Combo| -> Result<(), String> {
+            match &self.opts.delete_words {
+                Some(f) => f(count, *combo),
+                None => delete_words(count, combo),
+            }
+        };
+        match run(&combo) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Some(fallback) = self.cfg.delete_words.fallback_combo() {
+                    log::warn!("tinydict: delete-words primary combo failed ({e}); trying fallback");
+                    run(&fallback)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
     fn stop_listener(&mut self) {
         if let Some(mut l) = self.listener.take() {
             l.stop();
@@ -424,6 +491,20 @@ impl Worker {
                 // Hand the listener's recent audio to the recording so words
                 // spoken right after the phrase are not lost.
                 self.start_recording(Some((preroll, rate)), false);
+            }
+            ListenerEvent::DeleteWords { count } => {
+                if self.state != EngineState::Listening {
+                    return; // toggled off meanwhile
+                }
+                log::info!("tinydict: delete-words command — deleting {count} word(s)");
+                match self.do_delete_words(count) {
+                    Ok(()) => log::info!("tinydict: deleted {count} word(s)"),
+                    Err(e) => {
+                        log::error!("tinydict: delete-words: {e}");
+                        self.last_error = Some(format!("delete-words: {e}"));
+                    }
+                }
+                // Stay in Listening: the listener keeps running.
             }
             ListenerEvent::Failed(e) => {
                 self.last_error = Some(format!("wake listener: {e}"));
@@ -733,6 +814,29 @@ impl Worker {
                 let text = self.transcript_for_injection(&text);
                 if text.trim().is_empty() {
                     // The transcript was only the stop word — nothing to inject.
+                    self.end_record_flow();
+                } else if self.cfg.delete_words.enabled
+                    && let Some(n) = wakeword::match_delete_transcript(
+                        &text,
+                        &self.cfg.delete_words.template,
+                        self.cfg.delete_words.max_words,
+                    ) {
+                    // Hotkey path: the whole transcript is the delete command.
+                    // Checked only here, after ASR — a recording started by a
+                    // wake word is never interrupted by this.
+                    log::info!("tinydict: delete-words command in transcript (n={n})");
+                    self.set_state(EngineState::Injecting);
+                    match self.do_delete_words(n) {
+                        Ok(()) => {
+                            self.last_transcript = Some(text.clone());
+                            self.last_error = None;
+                            log::info!("tinydict: deleted {n} word(s)");
+                        }
+                        Err(e) => {
+                            log::error!("tinydict: delete-words: {e}");
+                            self.last_error = Some(format!("delete-words: {e}"));
+                        }
+                    }
                     self.end_record_flow();
                 } else {
                     let preview: String = text.chars().take(160).collect();

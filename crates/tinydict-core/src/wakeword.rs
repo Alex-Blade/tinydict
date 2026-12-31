@@ -14,7 +14,7 @@
 //! The listener holds its own microphone stream while active; the stop monitor
 //! runs during recording off a tap of the recording stream (no second capture).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -468,6 +468,190 @@ impl WakeMatcher {
 }
 
 // ---------------------------------------------------------------------------
+// Delete-words command matcher ("delete {n} words" template)
+// ---------------------------------------------------------------------------
+
+/// A parsed delete-words template: fixed prefix words, one `{n}` count slot,
+/// fixed suffix words. All fixed words are stored normalized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteTemplate {
+    pub prefix: Vec<String>,
+    pub suffix: Vec<String>,
+}
+
+impl DeleteTemplate {
+    /// Parse a template with exactly one `{n}` placeholder. The prefix must
+    /// be non-empty (a bare count is not a command); the suffix may be empty.
+    pub fn from_template(template: &str) -> Result<Self, String> {
+        if template.matches("{n}").count() != 1 {
+            return Err(format!(
+                "delete-words template must contain exactly one {{n}} placeholder: {template:?}"
+            ));
+        }
+        let (pre, suf) = template
+            .split_once("{n}")
+            .ok_or_else(|| format!("delete-words template is missing {{n}}: {template:?}"))?;
+        let prefix = normalize_phrase(pre);
+        if prefix.is_empty() {
+            return Err(format!(
+                "delete-words template needs words before {{n}}: {template:?}"
+            ));
+        }
+        Ok(Self {
+            prefix,
+            suffix: normalize_phrase(suf),
+        })
+    }
+
+    /// Total number of words in a matched utterance.
+    pub fn total_words(&self) -> usize {
+        self.prefix.len() + 1 + self.suffix.len()
+    }
+}
+
+/// Number words 1..=20 in en/ru/uk (normalized forms; `п'ять` → `пять`).
+/// The phonetic layer is deliberately not used for numbers: short words are
+/// too easy to confuse, and a wrong count deletes the wrong amount.
+fn number_word_value(normalized: &str) -> Option<usize> {
+    const EN: [&str; 20] = [
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+        "seventeen", "eighteen", "nineteen", "twenty",
+    ];
+    const RU: [&str; 20] = [
+        "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь",
+        "девять", "десять", "одиннадцать", "двенадцать", "тринадцать",
+        "четырнадцать", "пятнадцать", "шестнадцать", "семнадцать",
+        "восемнадцать", "девятнадцать", "двадцать",
+    ];
+    const UK: [&str; 20] = [
+        "один", "два", "три", "чотири", "пять", "шість", "сім", "вісім",
+        "девять", "десять", "одинадцять", "дванадцять", "тринадцять",
+        "чотирнадцять", "п'ятнадцять", "шістнадцять", "сімнадцять",
+        "вісімнадцять", "дев'ятнадцять", "двадцять",
+    ];
+    // UK entries above use the raw apostrophe forms for "п'ятнадцять" etc.;
+    // normalize_word drops the apostrophe, so look those up in normalized form.
+    if let Some(i) = EN.iter().position(|w| *w == normalized) {
+        return Some(i + 1);
+    }
+    if let Some(i) = RU.iter().position(|w| *w == normalized) {
+        return Some(i + 1);
+    }
+    for (i, w) in UK.iter().enumerate() {
+        if normalize_word(w) == normalized {
+            return Some(i + 1);
+        }
+    }
+    None
+}
+
+/// Parse the count slot: raw digits first (`normalize_word` drops digits),
+/// then a number word by its normalized form. `None` for anything else.
+fn parse_number_token(raw: &str, normalized: &str) -> Option<usize> {
+    let raw = raw.trim();
+    if !raw.is_empty() && raw.chars().all(|c| c.is_ascii_digit()) {
+        return raw.parse::<usize>().ok().filter(|&n| n >= 1);
+    }
+    number_word_value(normalized)
+}
+
+fn is_digit_token(raw: &str) -> bool {
+    !raw.trim().is_empty() && raw.trim().chars().all(|c| c.is_ascii_digit())
+}
+
+/// Does a token sequence (raw + normalized) match the template? Exact length,
+/// fuzzy fixed words (one edit, like wake), exact count slot.
+fn match_delete_sequence(
+    tokens: &[(String, String)],
+    template: &DeleteTemplate,
+    max_words: usize,
+) -> Option<usize> {
+    if tokens.len() != template.total_words() {
+        return None;
+    }
+    let p = template.prefix.len();
+    for (i, pw) in template.prefix.iter().enumerate() {
+        if !words_close_text(&tokens[i].1, pw) {
+            return None;
+        }
+    }
+    let n = parse_number_token(&tokens[p].0, &tokens[p].1)?;
+    if n > max_words {
+        return None;
+    }
+    for (j, sw) in template.suffix.iter().enumerate() {
+        if !words_close_text(&tokens[p + 1 + j].1, sw) {
+            return None;
+        }
+    }
+    Some(n)
+}
+
+/// Whole-transcript check for the hotkey path: the transcript must be
+/// exactly the command (no extra words) to trigger a deletion. Returns the
+/// count, or `None` when it is not the command (or the template is invalid).
+pub fn match_delete_transcript(text: &str, template: &str, max_words: usize) -> Option<usize> {
+    let template = DeleteTemplate::from_template(template).ok()?;
+    let tokens: Vec<(String, String)> = text
+        .split_whitespace()
+        .map(|tok| (tok.to_string(), normalize_word(tok)))
+        // Drop punctuation-only tokens; keep digit tokens (their normalized
+        // form is empty, but the raw form carries the count).
+        .filter(|(raw, norm)| !norm.is_empty() || is_digit_token(raw))
+        .collect();
+    match_delete_sequence(&tokens, &template, max_words)
+}
+
+/// Rolling-window matcher for the Listening path. Unlike [`WakeMatcher`] it
+/// only checks committed words: deletion is irreversible, so a live
+/// `Partial` hypothesis must never fire it.
+pub struct DeleteWordsMatcher {
+    template: DeleteTemplate,
+    max_words: usize,
+    recent: VecDeque<(String, String)>,
+    cap: usize,
+}
+
+impl DeleteWordsMatcher {
+    pub fn new(template: &str, max_words: usize) -> Result<Self, String> {
+        let template = DeleteTemplate::from_template(template)?;
+        let cap = template.total_words() + 2;
+        Ok(Self {
+            template,
+            max_words,
+            recent: VecDeque::new(),
+            cap,
+        })
+    }
+
+    /// Feed committed words; `Some(n)` when the tail matches the template
+    /// (window resets). The check runs after every word, mid-batch included.
+    pub fn feed(&mut self, commit_words: &[tinyasr::Word]) -> Option<usize> {
+        for w in commit_words {
+            let norm = normalize_word(&w.text);
+            if norm.is_empty() && !is_digit_token(&w.text) {
+                continue;
+            }
+            self.recent.push_back((w.text.clone(), norm));
+            if self.recent.len() > self.cap {
+                self.recent.pop_front();
+            }
+            let window: Vec<(String, String)> = self.recent.iter().cloned().collect();
+            if let Some(n) = match_delete_sequence(&window[window.len().saturating_sub(self.template.total_words())..], &self.template, self.max_words) {
+                self.reset();
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    pub fn reset(&mut self) {
+        self.recent.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
 // tinyasr session options for live listeners
 // ---------------------------------------------------------------------------
 
@@ -548,6 +732,9 @@ pub enum ListenerEvent {
     Wake { preroll: Vec<f32>, rate: u32 },
     /// Fatal listener error (the listener stopped itself).
     Failed(String),
+    /// The delete-words command was recognized (committed words only).
+    /// Unlike `Wake`, the listener keeps running after this event.
+    DeleteWords { count: usize },
 }
 
 /// Parameters for [`spawn_listener`].
@@ -562,6 +749,11 @@ pub struct ListenerOpts {
     pub phonetic: bool,
     /// Unpacked espeak-ng data directory.
     pub espeak_data_dir: PathBuf,
+    /// Delete-words template (e.g. `"удали {n} слов"`); `None` → disabled.
+    /// The matcher runs on committed words only and does not stop listening.
+    pub delete_template: Option<String>,
+    /// Upper bound for the delete-words count.
+    pub delete_max_words: usize,
 }
 
 /// Handle to a running listener: [`Listener::stop`] waits for the thread.
@@ -634,6 +826,18 @@ where
         opts.phonetic,
         &opts.espeak_data_dir,
     )?;
+    // Delete-words matcher is optional: a bad template disables it (with a
+    // warning) instead of killing the listener.
+    let mut delete_matcher = match &opts.delete_template {
+        Some(template) => match DeleteWordsMatcher::new(template, opts.delete_max_words) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                log::warn!("tinydict: delete-words disabled: {e}");
+                None
+            }
+        },
+        None => None,
+    };
     let mut session = match make_session(asr.as_ref(), &opts.langs) {
         Some(s) => s,
         None => return Err("no languages for the listener session".into()),
@@ -706,7 +910,19 @@ where
         if raw_acc.len() >= target_raw {
             let out = resampler.push(&raw_acc);
             raw_acc.clear();
-            if match_commit(&mut session, &mut matcher, &out) {
+            if let Some(hit) = match_listener(&mut session, &mut matcher, &mut delete_matcher, &out) {
+                if let ListenerHit::Delete(count) = hit {
+                    log::info!("tinydict: delete-words command matched (n={count})");
+                    matcher.reset();
+                    if let Some(dm) = &mut delete_matcher {
+                        dm.reset();
+                    }
+                    // Drop the command audio so it does not leak into the
+                    // next recording's pre-roll; keep listening.
+                    preroll.clear();
+                    on_event(ListenerEvent::DeleteWords { count });
+                    continue;
+                }
                 log::info!("tinydict: wake phrase matched");
                 matcher.reset();
                 // Recognition took some ms; the audio callback kept filling the
@@ -729,6 +945,46 @@ where
     }
     drop(stream);
     Ok(())
+}
+
+/// What the listener matched in a batch of audio.
+enum ListenerHit {
+    /// Wake phrase (Commit or Partial) — start recording.
+    Wake,
+    /// Delete-words command (Commit only) — delete, keep listening.
+    Delete(usize),
+}
+
+/// Feed resampled audio to the listener session; the first hit wins.
+/// Delete is checked before wake on `Commit` (a delete command must not
+/// start a recording), and delete never fires on a `Partial` hypothesis.
+fn match_listener(
+    session: &mut tinyasr::Session<'_>,
+    matcher: &mut WakeMatcher,
+    delete_matcher: &mut Option<DeleteWordsMatcher>,
+    audio: &[f32],
+) -> Option<ListenerHit> {
+    for ev in session.push(audio) {
+        match ev {
+            tinyasr::Event::Commit(words) => {
+                if let Some(dm) = delete_matcher.as_mut() {
+                    if let Some(n) = dm.feed(&words) {
+                        return Some(ListenerHit::Delete(n));
+                    }
+                }
+                if matcher.feed(&words) {
+                    return Some(ListenerHit::Wake);
+                }
+            }
+            tinyasr::Event::Partial { open, tail } => {
+                if matcher.feed_hypothesis(&open, &tail) {
+                    return Some(ListenerHit::Wake);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Feed resampled audio to the session; true when the phrase matched.
@@ -1074,6 +1330,101 @@ mod tests {
     fn matcher_empty_phrase_rejected() {
         let dir = std::env::temp_dir();
         assert!(WakeMatcher::new(MatchKind::Wake, "   ", false, &dir).is_err());
+    }
+
+    #[test]
+    fn delete_template_parse() {
+        let t = DeleteTemplate::from_template("удали {n} слов").unwrap();
+        assert_eq!(t.prefix, vec!["удали".to_string()]);
+        assert_eq!(t.suffix, vec!["слов".to_string()]);
+        assert_eq!(t.total_words(), 3);
+        // Suffix may be empty.
+        assert!(DeleteTemplate::from_template("delete {n}").is_ok());
+        // Exactly one placeholder.
+        assert!(DeleteTemplate::from_template("удали слов").is_err());
+        assert!(DeleteTemplate::from_template("удали {n} {n} слов").is_err());
+        // Prefix is required.
+        assert!(DeleteTemplate::from_template("{n} слов").is_err());
+    }
+
+    #[test]
+    fn delete_number_words_en_ru_uk() {
+        assert_eq!(number_word_value("two"), Some(2));
+        assert_eq!(number_word_value("twenty"), Some(20));
+        assert_eq!(number_word_value("два"), Some(2));
+        assert_eq!(number_word_value("двадцать"), Some(20));
+        assert_eq!(number_word_value("чотири"), Some(4));
+        assert_eq!(number_word_value("пять"), Some(5)); // uk "п'ять" normalized
+        assert_eq!(number_word_value("п'ятнадцять"), None); // raw form, not normalized
+        assert_eq!(parse_number_token("2", ""), Some(2));
+        assert_eq!(parse_number_token("0", ""), None);
+        assert_eq!(parse_number_token("два", "два"), Some(2));
+        assert_eq!(parse_number_token("bogus", "bogus"), None);
+    }
+
+    #[test]
+    fn delete_matcher_feed() {
+        let mut m = DeleteWordsMatcher::new("удали {n} слов", 20).unwrap();
+        // Prefix only — no hit.
+        assert_eq!(m.feed(&[word("удали")]), None);
+        // Count + fuzzy suffix ("слова" ≈ "слов", one edit) — hit.
+        assert_eq!(m.feed(&[word("два"), word("слова")]), Some(2));
+        // Digits work too.
+        assert_eq!(m.feed(&[word("удали"), word("3"), word("слов")]), Some(3));
+        // English template, number word.
+        let mut en = DeleteWordsMatcher::new("delete {n} words", 20).unwrap();
+        assert_eq!(
+            en.feed(&[word("delete"), word("five"), word("words")]),
+            Some(5)
+        );
+        // Ukrainian number word.
+        let mut uk = DeleteWordsMatcher::new("delete {n} words", 20).unwrap();
+        assert_eq!(
+            uk.feed(&[word("delete"), word("чотири"), word("words")]),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn delete_matcher_rejects_over_max_and_partial() {
+        let mut m = DeleteWordsMatcher::new("delete {n} words", 5).unwrap();
+        // n > maxWords — silence.
+        assert_eq!(
+            m.feed(&[word("delete"), word("ten"), word("words")]),
+            None
+        );
+        // Missing count — silence.
+        assert_eq!(m.feed(&[word("delete"), word("words")]), None);
+        // Unrelated words — silence.
+        assert_eq!(m.feed(&[word("hello"), word("world")]), None);
+    }
+
+    #[test]
+    fn delete_match_transcript_whole_only() {
+        assert_eq!(
+            match_delete_transcript("удали два слова", "удали {n} слов", 20),
+            Some(2)
+        );
+        assert_eq!(
+            match_delete_transcript("удали 3 слов", "удали {n} слов", 20),
+            Some(3)
+        );
+        // Extra words — dictation, not a command.
+        assert_eq!(
+            match_delete_transcript("привет, удали два слова", "удали {n} слов", 20),
+            None
+        );
+        assert_eq!(
+            match_delete_transcript("удали два слова пожалуйста", "удали {n} слов", 20),
+            None
+        );
+        // Over max — None.
+        assert_eq!(
+            match_delete_transcript("удали десять слов", "удали {n} слов", 5),
+            None
+        );
+        // Bad template — None.
+        assert_eq!(match_delete_transcript("удали два", "удали слов", 20), None);
     }
 
     #[test]
