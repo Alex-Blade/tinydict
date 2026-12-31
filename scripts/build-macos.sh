@@ -113,13 +113,22 @@ copy_artifacts() { # $1: target directory (e.g. universal-apple-darwin)
   # right after "Artifacts:", before any copy. Missing dmg is not fatal.
   dmg="$(find "$tdir/dmg" -maxdepth 1 -name '*.dmg' 2>/dev/null | head -1 || true)"
   app="$(find "$tdir/macos" -maxdepth 1 -name '*.app' 2>/dev/null | head -1 || true)"
-  [ -n "$dmg" ] && cp "$dmg" "$OUT/" && echo "  → $OUT/$(basename "$dmg")"
+  if [ -n "$dmg" ]; then
+    cp "$dmg" "$OUT/"
+    echo "  → $OUT/$(basename "$dmg")"
+  fi
   if [ -n "$app" ]; then
     rm -rf "$OUT/$(basename "$app")"
     cp -R "$app" "$OUT/"
     echo "  → $OUT/$(basename "$app")"
   fi
-  [ -z "$dmg" ] && [ -z "$app" ] && echo "  (no artifacts found in $tdir)" >&2
+  if [ -z "$dmg" ] && [ -z "$app" ]; then
+    echo "  (no artifacts found in $tdir)" >&2
+  fi
+  # Explicit success: the trailing `&&` chain above used to return 1
+  # whenever an artifact WAS found, and under `set -e` the caller died
+  # right after "Artifacts:" — before anything was copied or installed.
+  return 0
 }
 
 if [ -n "$TARGET" ]; then
