@@ -205,3 +205,14 @@ Real installer builds — in CI (`.github/workflows/ci.yml`: matrix ubuntu/windo
 - YODAS v3 dataset: CC BY 3.0.
 - espeak-ng data subset (wake-word phonetics): GPL-3.0-or-later, © eSpeak NG contributors
   (the data is extracted from the pure-Rust [espeak-ng crate](https://crates.io/crates/espeak-ng)).
+
+## AI assistance
+
+This project was developed with the assistance of AI language models:
+
+- [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (Alibaba Qwen Team) — Apache-2.0
+- [Muse Glimmer 1.5](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (Meta Superintelligence Labs) — Apache-2.0
+
+They were used during development (code, debugging, documentation). Neither model is
+bundled with TinyDict or used at runtime: speech recognition runs entirely on the
+local tinyasr models listed above. No model weights are redistributed in this repository.
