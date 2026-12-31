@@ -15,5 +15,6 @@ pub mod resample;
 pub mod trigger;
 pub mod wakeword;
 pub mod wav;
+pub mod wyoming;
 
 pub use config::{Config, TriggerMode};
