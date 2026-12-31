@@ -25,7 +25,7 @@ use tauri_plugin_autostart::ManagerExt as AutostartExt;
 use tauri_plugin_autostart::MacosLauncher;
 
 use tinydict_core::audio::MicInfo;
-use tinydict_core::config::{Config, Language, TriggerMode};
+use tinydict_core::config::{Config, Injection, Language, TriggerMode};
 use tinydict_core::engine::{self, Engine, EngineState, EngineStatus};
 
 /// Tray icons (embedded — do not depend on where resources are located).
@@ -396,11 +396,28 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Engine + status channel. State must be registered before
     // build_menu: the menu reads the config via app.state::<TinyDictState>().
     let (status_tx, status_rx) = mpsc::channel::<EngineStatus>();
+    // Injection must run on the main thread: on macOS enigo's TIS calls
+    // assert the main queue and trap (SIGTRAP) when called from the
+    // engine thread. Dispatch to the main thread and wait for the result.
+    let main_handle = app.handle().clone();
     let engine = engine::spawn(
         engine::EngineOpts {
             config_path: config_path.clone(),
             resource_dir,
             app_data_dir,
+            inject: Some(std::sync::Arc::new(move |text: String, method: Injection| {
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                let handle = main_handle.clone();
+                if let Err(e) = handle.run_on_main_thread(move || {
+                    let _ = tx.send(tinydict_core::inject::inject(&text, method));
+                }) {
+                    return Err(format!("dispatch injection to main thread: {e}"));
+                }
+                match rx.recv() {
+                    Ok(res) => res,
+                    Err(_) => Err("main thread dropped injection result".to_string()),
+                }
+            })),
         },
         status_tx,
     );

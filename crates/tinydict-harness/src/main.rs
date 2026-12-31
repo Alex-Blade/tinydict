@@ -236,6 +236,7 @@ fn cmd_engine(args: &[String]) -> Result<(), String> {
             config_path: config_path.clone(),
             resource_dir: models_dir,
             app_data_dir: work_dir.clone(),
+            inject: None,
         },
         status_tx,
     );

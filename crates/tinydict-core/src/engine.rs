@@ -75,6 +75,15 @@ pub struct EngineOpts {
     pub resource_dir: PathBuf,
     /// App-data dir (unpacked models, default config).
     pub app_data_dir: PathBuf,
+    /// Text injection, if the host needs it on a specific thread.
+    ///
+    /// On macOS enigo's `text()`/`key()` call TIS input-source APIs that
+    /// `dispatch_assert_queue` to the main thread — calling them from the
+    /// engine thread traps (SIGTRAP, `dispatch_assert_queue_fail`) on the
+    /// first injection. The Tauri host therefore supplies a closure that
+    /// dispatches to the main thread and waits for the result. `None` →
+    /// inject directly on the engine thread (harness / non-macOS).
+    pub inject: Option<std::sync::Arc<dyn Fn(String, Injection) -> Result<(), String> + Send + Sync>>,
 }
 
 /// Engine handle: sends commands; stops on drop.
@@ -734,7 +743,11 @@ impl Worker {
                     );
                     self.set_state(EngineState::Injecting);
                     let injection: Injection = self.cfg.injection;
-                    match inject(&text, injection) {
+                    let inject_result = match &self.opts.inject {
+                        Some(f) => f(text.clone(), injection),
+                        None => inject(&text, injection),
+                    };
+                    match inject_result {
                         Ok(()) => {
                             self.last_transcript = Some(text.clone());
                             self.last_error = None;
