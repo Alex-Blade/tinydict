@@ -377,14 +377,26 @@ if [ -z "$SIGN_IDENTITY" ] && command -v openssl >/dev/null 2>&1; then
 fi
 if [ -n "$SIGN_IDENTITY" ]; then
   log "signing $APP with identity: $SIGN_IDENTITY"
-  codesign --force --deep --sign "$SIGN_IDENTITY" "$APP" \
-    && codesign --verify --deep --strict "$APP" \
-    && ok "codesign ($SIGN_IDENTITY): OK"
-  codesign -dv --verbose=4 "$APP" 2>&1 | grep -E "Authority|Signature" | head -2 || true
+  # Signing/verification must not abort the install: a failed verify (e.g.
+  # self-signed cert not trusted by codesign --strict) is a warning, the
+  # copy below is what the user actually wants. `set -e` + `&&` chains
+  # would otherwise exit here and nothing gets copied.
+  if codesign --force --deep --sign "$SIGN_IDENTITY" "$APP"; then
+    if codesign --verify --deep --strict "$APP"; then
+      ok "codesign ($SIGN_IDENTITY): OK"
+    else
+      warn "codesign --verify failed for $SIGN_IDENTITY — installing anyway"
+    fi
+    codesign -dv --verbose=4 "$APP" 2>&1 | grep -E "Authority|Signature" | head -2 || true
+  else
+    warn "codesign with $SIGN_IDENTITY failed — falling back to ad-hoc"
+    codesign --force --deep --sign - "$APP" || true
+  fi
 else
   log "ad-hoc signing $APP (grants will reset on rebuild — set up a signing identity)"
-  codesign --force --deep --sign - "$APP"
-  codesign --verify --deep --strict "$APP" && ok "codesign (ad-hoc): OK"
+  codesign --force --deep --sign - "$APP" || warn "ad-hoc codesign failed — installing unsigned"
+  codesign --verify --deep --strict "$APP" 2>/dev/null && ok "codesign (ad-hoc): OK" \
+    || warn "codesign --verify failed (ad-hoc) — installing anyway"
 fi
 
 # ------------------------------------------------------------------ install
@@ -393,6 +405,10 @@ mkdir -p "$INSTALL_DIR"
 log "copying $APP -> $INSTALL_DIR/TinyDict.app"
 rm -rf "$INSTALL_DIR/TinyDict.app"
 cp -R "$APP" "$INSTALL_DIR/TinyDict.app"
+[ -d "$INSTALL_DIR/TinyDict.app" ] || {
+  echo "Copy failed: $INSTALL_DIR/TinyDict.app does not exist after cp -R (source: $APP)" >&2
+  exit 1
+}
 ok "installed: $INSTALL_DIR/TinyDict.app"
 
 if [ "$OPEN_APP" = "1" ]; then
