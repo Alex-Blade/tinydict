@@ -3919,7 +3919,7 @@ checksum = "535bb570b41437c9e33f180bcd2a36182c0c6a312b115cfb6cdaa7f48ab85a22"
 
 [[package]]
 name = "tinydict"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "log",
  "serde",
@@ -3932,7 +3932,7 @@ dependencies = [
 
 [[package]]
 name = "tinydict-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arboard",
  "cpal",
@@ -3950,7 +3950,7 @@ dependencies = [
 
 [[package]]
 name = "tinydict-harness"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "env_logger",
  "log",

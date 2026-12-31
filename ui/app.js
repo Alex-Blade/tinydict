@@ -356,6 +356,12 @@ async function loadConfig() {
   $("langEn").checked = !disabledLangs.includes("en");
   $("langRu").checked = !disabledLangs.includes("ru");
   $("langUk").checked = !disabledLangs.includes("uk");
+  const dw = cfg.deleteWords || {};
+  $("deleteWordsEnabled").checked = !!dw.enabled;
+  $("deleteWordsTemplate").value = dw.template || "";
+  $("deleteWordsMax").value = dw.maxWords || 20;
+  setKeyBind("deleteWordsCombo", dw.keyCombo || "");
+  setKeyBind("deleteWordsFallback", dw.fallbackCombo || "");
 
   await refreshMics(cfg.micDevice || "default");
 }
@@ -384,6 +390,13 @@ function collectConfig() {
       disabledLangs: ["en", "ru", "uk"].filter(
         (l) => !$(l === "en" ? "langEn" : l === "ru" ? "langRu" : "langUk").checked
       ),
+    },
+    deleteWords: {
+      enabled: $("deleteWordsEnabled").checked,
+      template: $("deleteWordsTemplate").value.trim(),
+      maxWords: parseInt($("deleteWordsMax").value, 10) || 20,
+      keyCombo: $("deleteWordsCombo").dataset.value.trim() || "",
+      fallbackCombo: $("deleteWordsFallback").dataset.value.trim() || null,
     },
   };
 }

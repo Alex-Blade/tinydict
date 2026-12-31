@@ -69,7 +69,10 @@ foreach ($f in @($setup, $msi)) {
   }
 }
 if (Test-Path $exe) {
-  $dst = Join-Path $OutDir "TinyDict_0.1.0_x64.exe"
+  $verMatch = Select-String -Path (Join-Path $RepoRoot "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' |
+    Select-Object -First 1
+  $ver = if ($verMatch) { $verMatch.Matches[0].Groups[1].Value } else { "0.1.0" }
+  $dst = Join-Path $OutDir "TinyDict_${ver}_x64.exe"
   Copy-Item $exe $dst -Force
   $artifacts += $dst
 }

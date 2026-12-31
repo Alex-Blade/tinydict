@@ -21,6 +21,13 @@
 //!     "stopByVoice": false,         // stop recording by voice
 //!     "phonetic": true,             // espeak-ng IPA matching across languages
 //!     "lang": ""                    // session language; empty = by phrase script
+//!   },
+//!   "deleteWords": {               // voice command "delete m words"
+//!     "enabled": false,            // off by default (destructive)
+//!     "template": "delete {n} words", // exactly one {n} placeholder
+//!     "maxWords": 20,
+//!     "keyCombo": "",              // empty = platform default (macOS: Alt+Backspace; Win/Linux: Ctrl+Backspace)
+//!     "fallbackCombo": null        // only if the primary combo fails to send
 //!   }
 //! }
 //! ```
@@ -151,6 +158,96 @@ impl WakeWordConfig {
     }
 }
 
+/// Voice command "delete m words" settings.
+///
+/// Works in both modes: in Listening it fires immediately on a committed
+/// utterance; in hotkey mode it fires after ASR when the whole transcript is
+/// the command. Top-level (not under `wakeWord`) because the hotkey path does
+/// not need wake-word mode.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeleteWordsConfig {
+    /// Off by default: deletion is destructive and irreversible.
+    pub enabled: bool,
+    /// Template with exactly one `{n}` placeholder for the word count,
+    /// e.g. `"delete {n} words"` / `"удали {n} слов"`. The count is a number
+    /// word (en/ru/uk, 1–20) or digits.
+    pub template: String,
+    /// Upper bound for the count (clamped to 1..=100).
+    #[serde(rename = "maxWords")]
+    pub max_words: usize,
+    /// Key combination for deleting one word, e.g. `"Ctrl+Backspace"`.
+    /// Empty → platform default: `Alt+Backspace` on macOS, `Ctrl+Backspace`
+    /// on Windows/Linux (Alt+Backspace is not standard there).
+    #[serde(rename = "keyCombo")]
+    pub key_combo: String,
+    /// Optional alternative combination, used only when sending the primary
+    /// combination fails. There is no feedback whether an app deleted a word,
+    /// so a "did not work" fallback cannot be detected automatically.
+    #[serde(rename = "fallbackCombo", default)]
+    pub fallback_combo: Option<String>,
+}
+
+impl Default for DeleteWordsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            template: "delete {n} words".to_string(),
+            max_words: 20,
+            key_combo: String::new(),
+            fallback_combo: None,
+        }
+    }
+}
+
+impl DeleteWordsConfig {
+    /// Primary deletion combination: the explicit `keyCombo` when set,
+    /// otherwise the platform default. The main key must be Backspace
+    /// (delete backward); other keys are rejected.
+    pub fn combo(&self) -> Result<Combo, String> {
+        if self.key_combo.trim().is_empty() {
+            return parse_combo(default_delete_words_combo_str())
+                .ok_or_else(|| "platform default delete-words combo is unparseable".to_string());
+        }
+        parse_delete_words_combo(&self.key_combo)
+    }
+
+    /// Fallback combination when configured and valid; `None` otherwise.
+    pub fn fallback_combo(&self) -> Option<Combo> {
+        let raw = self.fallback_combo.as_deref()?;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        parse_delete_words_combo(raw).ok()
+    }
+}
+
+/// Platform default for deleting one word backward. macOS apps delete a word
+/// with Option+Delete; Windows/Linux editors use Ctrl+Backspace.
+fn default_delete_words_combo_str() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Alt+Backspace"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Ctrl+Backspace"
+    }
+}
+
+/// Parse a delete-words combination: a valid combo whose main key is
+/// Backspace (deleting forward with Delete would remove the wrong words).
+fn parse_delete_words_combo(s: &str) -> Result<Combo, String> {
+    validate_combo(s)?;
+    let combo = parse_combo(s).ok_or_else(|| format!("cannot parse combo: {s}"))?;
+    if combo.keycode != keys::BACKSPACE {
+        return Err(format!(
+            "delete-words combo must end with Backspace, got: {s}"
+        ));
+    }
+    Ok(combo)
+}
+
 impl Default for TriggerConfig {
     fn default() -> Self {
         Self {
@@ -210,6 +307,9 @@ pub struct Config {
     /// Wake-word (voice activation) mode settings.
     #[serde(rename = "wakeWord")]
     pub wake_word: WakeWordConfig,
+    /// Voice command "delete m words" settings.
+    #[serde(rename = "deleteWords")]
+    pub delete_words: DeleteWordsConfig,
 }
 
 impl Default for Config {
@@ -223,6 +323,7 @@ impl Default for Config {
             autostart: false,
             verbose: false,
             wake_word: WakeWordConfig::default(),
+            delete_words: DeleteWordsConfig::default(),
         }
     }
 }
@@ -264,6 +365,22 @@ impl Config {
                 self.wake_word.listen_trigger = Some(v);
             }
         }
+        self.delete_words.template = self.delete_words.template.trim().to_string();
+        self.delete_words.key_combo = self.delete_words.key_combo.trim().to_string();
+        if let Some(v) = &mut self.delete_words.fallback_combo {
+            let v = v.trim().to_string();
+            if v.is_empty() {
+                self.delete_words.fallback_combo = None;
+            } else {
+                self.delete_words.fallback_combo = Some(v);
+            }
+        }
+        // 0 means "not set" → the default; otherwise clamp to the sane range.
+        self.delete_words.max_words = if self.delete_words.max_words == 0 {
+            20
+        } else {
+            self.delete_words.max_words.clamp(1, 100)
+        };
     }
 
     /// Listening-mode hotkey as a trigger spec, if configured.
@@ -763,6 +880,73 @@ mod tests {
         cfg2.validate();
         assert_eq!(cfg2.wake_word.phrase, "hey dict");
         assert_eq!(cfg2.wake_word.effective_stop_phrase(), "hey dict");
+    }
+
+    #[test]
+    fn delete_words_defaults_and_roundtrip() {
+        let cfg = Config::default();
+        assert!(!cfg.delete_words.enabled);
+        assert_eq!(cfg.delete_words.template, "delete {n} words");
+        assert_eq!(cfg.delete_words.max_words, 20);
+        assert_eq!(cfg.delete_words.key_combo, "");
+        assert_eq!(cfg.delete_words.fallback_combo, None);
+        // Legacy configs without the section default it.
+        let legacy: Config = serde_json::from_str(r#"{"language": "en"}"#).unwrap();
+        assert!(!legacy.delete_words.enabled);
+
+        let raw = r#"{"deleteWords": {"enabled": true, "template": "удали {n} слов", "maxWords": 5, "keyCombo": "Alt+Backspace", "fallbackCombo": "Ctrl+Backspace"}}"#;
+        let cfg: Config = serde_json::from_str(raw).unwrap();
+        assert!(cfg.delete_words.enabled);
+        assert_eq!(cfg.delete_words.template, "удали {n} слов");
+        assert_eq!(cfg.delete_words.max_words, 5);
+        assert_eq!(cfg.delete_words.key_combo, "Alt+Backspace");
+        assert_eq!(
+            cfg.delete_words.fallback_combo.as_deref(),
+            Some("Ctrl+Backspace")
+        );
+    }
+
+    #[test]
+    fn delete_words_validate_clamps_max() {
+        let mut cfg = Config::default();
+        cfg.delete_words.max_words = 0;
+        cfg.validate();
+        assert_eq!(cfg.delete_words.max_words, 20);
+        cfg.delete_words.max_words = 200;
+        cfg.validate();
+        assert_eq!(cfg.delete_words.max_words, 100);
+        cfg.delete_words.max_words = 7;
+        cfg.validate();
+        assert_eq!(cfg.delete_words.max_words, 7);
+    }
+
+    #[test]
+    fn delete_words_combo_platform_default_and_override() {
+        let cfg = Config::default();
+        let c = cfg.delete_words.combo().unwrap();
+        assert_eq!(c.keycode, keys::BACKSPACE);
+        #[cfg(target_os = "macos")]
+        assert!(c.alt && !c.ctrl);
+        #[cfg(not(target_os = "macos"))]
+        assert!(c.ctrl && !c.alt);
+
+        let mut cfg = Config::default();
+        cfg.delete_words.key_combo = "Alt+Backspace".to_string();
+        let c = cfg.delete_words.combo().unwrap();
+        assert!(c.alt && !c.ctrl);
+        // Main key other than Backspace → rejected (forward delete is wrong).
+        cfg.delete_words.key_combo = "Ctrl+Delete".to_string();
+        assert!(cfg.delete_words.combo().is_err());
+        // No modifier → rejected by validate_combo.
+        cfg.delete_words.key_combo = "Backspace".to_string();
+        assert!(cfg.delete_words.combo().is_err());
+        // Fallback: valid parses, invalid / empty → None.
+        cfg.delete_words.fallback_combo = Some("Ctrl+Backspace".to_string());
+        assert!(cfg.delete_words.fallback_combo().is_some());
+        cfg.delete_words.fallback_combo = Some("Ctrl+Space".to_string());
+        assert!(cfg.delete_words.fallback_combo().is_none());
+        cfg.delete_words.fallback_combo = Some("  ".to_string());
+        assert!(cfg.delete_words.fallback_combo().is_none());
     }
 
     #[test]

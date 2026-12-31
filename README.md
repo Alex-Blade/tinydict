@@ -132,9 +132,24 @@ real microphone (prints when the phrase is detected).
     "stopByVoice": false,
     "phonetic": true,
     "lang": ""
+  },
+  "deleteWords": {
+    "enabled": false,
+    "template": "delete {n} words",
+    "maxWords": 20,
+    "keyCombo": "",
+    "fallbackCombo": null
   }
 }
 ```
+
+`deleteWords`: voice command “delete m words” (e.g. `template: "удали {n} слов"`).
+Say it while listening and the last `m` words are deleted from the focused
+field without starting a recording; in hotkey mode the whole transcript must
+be the command. The count is a number word (en/ru/uk, 1–20) or digits, capped
+by `maxWords`. Empty `keyCombo` → platform default: `Alt+Backspace` on macOS,
+`Ctrl+Backspace` on Windows/Linux; `fallbackCombo` is tried only if sending
+the primary combo fails. Off by default — deletion is destructive.
 
 `wakeWord.lang`: empty → the listening session's language is estimated from
 the phrase's script (Latin → en, Cyrillic → ru+uk, mixed → all model

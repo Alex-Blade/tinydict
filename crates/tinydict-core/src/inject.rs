@@ -5,6 +5,7 @@
 //! raw-input applications (games), some IMEs do not receive synthesized input.
 
 use crate::config::Injection;
+use crate::trigger::Combo;
 
 /// Chunk size for typing long texts (plan: chunks with small delays), in characters.
 const TYPE_CHUNK: usize = 128;
@@ -21,6 +22,65 @@ pub fn inject(text: &str, method: Injection) -> Result<(), String> {
         Injection::Type => type_text(text),
         Injection::Paste => paste_text(text),
     }
+}
+
+/// Pause between word deletions, ms (gives the target app time to process).
+const DELETE_DELAY_MS: u64 = 15;
+
+/// Delete `count` words backward from the cursor in the focused field:
+/// the modifier combination from `combo` (e.g. `Alt+Backspace` on macOS,
+/// `Ctrl+Backspace` on Windows/Linux) pressed `count` times.
+///
+/// `combo` must end with Backspace — enforced by `config::DeleteWordsConfig`.
+/// Like [`inject`], this must run on the main thread on macOS (enigo TIS
+/// calls trap from other threads); the engine dispatches it via the
+/// `EngineOpts.delete_words` callback when the host provides one.
+pub fn delete_words(count: usize, combo: &Combo) -> Result<(), String> {
+    if count == 0 {
+        return Ok(());
+    }
+    let mut enigo = enigo::Enigo::new(&enigo::Settings::default())
+        .map_err(|e| format!("enigo init: {e}"))?;
+    use enigo::{Direction, Key, Keyboard};
+    let mods = modifier_keys(combo);
+    for m in &mods {
+        enigo
+            .key(*m, Direction::Press)
+            .map_err(|e| format!("delete modifier: {e}"))?;
+    }
+    let mut result: Result<(), String> = Ok(());
+    for i in 0..count {
+        if let Err(e) = enigo.key(Key::Backspace, Direction::Click) {
+            result = Err(format!("delete key: {e}"));
+            break;
+        }
+        if i + 1 < count {
+            std::thread::sleep(std::time::Duration::from_millis(DELETE_DELAY_MS));
+        }
+    }
+    // Release modifiers best-effort, even if a Backspace failed.
+    for m in mods.iter().rev() {
+        let _ = enigo.key(*m, Direction::Release);
+    }
+    result
+}
+
+/// Modifier keys for a combo, in press order (release is the reverse).
+fn modifier_keys(combo: &Combo) -> Vec<enigo::Key> {
+    let mut mods = Vec::new();
+    if combo.ctrl {
+        mods.push(enigo::Key::Control);
+    }
+    if combo.alt {
+        mods.push(enigo::Key::Alt);
+    }
+    if combo.shift {
+        mods.push(enigo::Key::Shift);
+    }
+    if combo.meta {
+        mods.push(enigo::Key::Meta);
+    }
+    mods
 }
 
 /// Typing with synthesized keys (enigo), in chunks at character boundaries.
@@ -100,6 +160,46 @@ mod tests {
     fn empty_text_is_noop() {
         assert!(inject("", Injection::Type).is_ok());
         assert!(inject("   ", Injection::Paste).is_ok());
+    }
+
+    #[test]
+    fn delete_words_zero_is_noop() {
+        // count 0 returns before touching enigo (no display needed).
+        let combo = Combo {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            meta: false,
+            keycode: 0x08,
+        };
+        assert!(delete_words(0, &combo).is_ok());
+    }
+
+    #[test]
+    fn modifier_keys_mapping() {
+        let combo = Combo {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            meta: true,
+            keycode: 0x08,
+        };
+        assert_eq!(
+            modifier_keys(&combo),
+            vec![
+                enigo::Key::Control,
+                enigo::Key::Alt,
+                enigo::Key::Meta
+            ]
+        );
+        let none = Combo {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            keycode: 0x08,
+        };
+        assert!(modifier_keys(&none).is_empty());
     }
 
     #[test]
