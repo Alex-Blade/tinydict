@@ -105,6 +105,14 @@ pub struct LaunchConfig {
     pub max_utterance_secs: u64,
     pub zeroconf: bool,
     pub zeroconf_name: Option<String>,
+    /// HTTP API for non-HA clients; honoured only by `tinydict-server`.
+    pub http: bool,
+    pub http_bind_host: String,
+    pub http_port: u16,
+    pub http_token: Option<String>,
+    /// Max transcription requests per minute per source IP; 0 = unlimited.
+    pub http_rate_limit: u32,
+    pub http_max_body_mb: usize,
 }
 
 impl Default for LaunchConfig {
@@ -119,6 +127,12 @@ impl Default for LaunchConfig {
             max_utterance_secs: 60,
             zeroconf: false,
             zeroconf_name: None,
+            http: false,
+            http_bind_host: "0.0.0.0".to_string(),
+            http_port: 8080,
+            http_token: None,
+            http_rate_limit: 60,
+            http_max_body_mb: 25,
         }
     }
 }
@@ -156,6 +170,22 @@ fn apply_config_value(cfg: &mut LaunchConfig, key: &str, value: &str) -> Result<
             }
         }
         "name" => cfg.zeroconf_name = Some(value.to_string()),
+        "http" => {
+            cfg.http = match value {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => return Err(format!("bad http value: {value:?} (true|false)")),
+            }
+        }
+        "http_bind" | "http-bind" => cfg.http_bind_host = value.to_string(),
+        "http_port" | "http-port" => cfg.http_port = parse_num("--http-port", value)?,
+        "http_token" => cfg.http_token = Some(value.to_string()),
+        "http_rate_limit" | "http-rate-limit" => {
+            cfg.http_rate_limit = parse_num("--http-rate-limit", value)?
+        }
+        "http_max_body_mb" | "http-max-body-mb" => {
+            cfg.http_max_body_mb = parse_num("--http-max-body-mb", value)?
+        }
         other => return Err(format!("unknown config key: {other:?}")),
     }
     Ok(())
@@ -245,9 +275,47 @@ pub fn parse_args(args: &[String]) -> Result<LaunchConfig, String> {
                 cfg.zeroconf_name = Some(args.get(i + 1).ok_or("--name needs a value")?.clone());
                 i += 1;
             }
+            "--http" => cfg.http = true,
+            "--http-bind" => {
+                cfg.http_bind_host = args.get(i + 1).ok_or("--http-bind needs a value")?.clone();
+                i += 1;
+            }
+            "--http-port" => {
+                cfg.http_port = parse_num(
+                    "--http-port",
+                    args.get(i + 1).ok_or("--http-port needs a value")?,
+                )?;
+                i += 1;
+            }
+            "--http-token" => {
+                cfg.http_token = Some(args.get(i + 1).ok_or("--http-token needs a value")?.clone());
+                i += 1;
+            }
+            "--http-rate-limit" => {
+                cfg.http_rate_limit = parse_num(
+                    "--http-rate-limit",
+                    args.get(i + 1).ok_or("--http-rate-limit needs a value")?,
+                )?;
+                i += 1;
+            }
+            "--http-max-body-mb" => {
+                cfg.http_max_body_mb = parse_num(
+                    "--http-max-body-mb",
+                    args.get(i + 1).ok_or("--http-max-body-mb needs a value")?,
+                )?;
+                i += 1;
+            }
             v => return Err(format!("unknown arg: {v}")),
         }
         i += 1;
+    }
+    // Keep tokens out of process listings: env beats the default, flags beat env.
+    if cfg.http_token.is_none() {
+        if let Ok(token) = std::env::var("TINYDICT_HTTP_TOKEN") {
+            if !token.is_empty() {
+                cfg.http_token = Some(token);
+            }
+        }
     }
     Ok(cfg)
 }
@@ -267,6 +335,32 @@ impl LaunchConfig {
         Ok(ServerConfig {
             bind,
             default_lang: self.default_lang.clone(),
+            max_utterance_secs: self.max_utterance_secs,
+        })
+    }
+
+    /// Resolves the HTTP listener settings for `tinydict-server --http`.
+    pub fn to_http_config(&self) -> Result<crate::http::HttpConfig, String> {
+        let bind: SocketAddr = if self.http_bind_host.contains(':') {
+            self.http_bind_host
+                .parse()
+                .map_err(|_| format!("bad --http-bind: {}", self.http_bind_host))?
+        } else {
+            format!("{}:{}", self.http_bind_host, self.http_port)
+                .parse()
+                .map_err(|_| {
+                    format!(
+                        "bad --http-bind/--http-port: {}:{}",
+                        self.http_bind_host, self.http_port
+                    )
+                })?
+        };
+        Ok(crate::http::HttpConfig {
+            bind,
+            default_lang: self.default_lang.clone(),
+            token: self.http_token.clone(),
+            rate_limit_per_min: self.http_rate_limit,
+            max_body_bytes: self.http_max_body_mb.saturating_mul(1024 * 1024),
             max_utterance_secs: self.max_utterance_secs,
         })
     }
@@ -415,7 +509,7 @@ fn info_payload(transcriber: &dyn Transcriber) -> Value {
 
 /// Picks the language for a transcription: explicit request (if supported),
 /// then detection, then the configured default, then the first advertised one.
-fn pick_language(
+pub(crate) fn pick_language(
     transcriber: &dyn Transcriber,
     audio: &[f32],
     requested: Option<&str>,
@@ -764,6 +858,43 @@ mod tests {
         assert_eq!(cfg.zeroconf_name.as_deref(), Some("test-box"));
         let server = cfg.to_server_config().unwrap();
         assert_eq!(server.bind.to_string(), "127.0.0.1:10301");
+    }
+
+    #[test]
+    fn parse_args_http_flags_and_config() {
+        let cfg = parse_args(&[
+            "--http".into(),
+            "--http-bind".into(),
+            "127.0.0.1".into(),
+            "--http-port".into(),
+            "8081".into(),
+            "--http-token".into(),
+            "tok".into(),
+            "--http-rate-limit".into(),
+            "10".into(),
+            "--http-max-body-mb".into(),
+            "5".into(),
+        ])
+        .unwrap();
+        assert!(cfg.http);
+        let http = cfg.to_http_config().unwrap();
+        assert_eq!(http.bind.to_string(), "127.0.0.1:8081");
+        assert_eq!(http.token.as_deref(), Some("tok"));
+        assert_eq!(http.rate_limit_per_min, 10);
+        assert_eq!(http.max_body_bytes, 5 * 1024 * 1024);
+
+        let path =
+            std::env::temp_dir().join(format!("tinydict-http-test-{}.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "http = true\nhttp_port = 8082\nhttp_rate_limit = 0\n",
+        )
+        .unwrap();
+        let cfg = parse_args(&["--config".into(), path.to_string_lossy().into()]).unwrap();
+        assert!(cfg.http);
+        assert_eq!(cfg.http_port, 8082);
+        assert_eq!(cfg.http_rate_limit, 0);
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

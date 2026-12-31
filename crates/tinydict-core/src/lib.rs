@@ -9,6 +9,7 @@ pub mod audio;
 pub mod bundle;
 pub mod config;
 pub mod engine;
+pub mod http;
 pub mod inject;
 pub mod permissions;
 pub mod resample;

@@ -11,3 +11,11 @@
 # max_utterance_secs = 60
 # zeroconf = true
 # name = tinydict
+# HTTP API for non-HA clients (OpenAI-compatible, POST /v1/audio/transcriptions).
+# Token via env TINYDICT_HTTP_TOKEN is preferred over putting it here.
+# http = false
+# http_bind = 127.0.0.1
+# http_port = 8080
+# http_token = secret
+# http_rate_limit = 60
+# http_max_body_mb = 25
