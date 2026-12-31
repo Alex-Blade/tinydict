@@ -22,7 +22,12 @@
 #   ./scripts/build-local-macos.sh
 #   UNIVERSAL=1 ./scripts/build-local-macos.sh   # universal binary instead
 #   OPEN_APP=0 ./scripts/build-local-macos.sh    # build only, do not launch
+#   STOP_APP=0 ./scripts/build-local-macos.sh    # do not quit a running copy before replacing it
 #   INSTALL_DIR=/Applications ./scripts/build-local-macos.sh
+#
+# Update flow: when a previous TinyDict is already installed (and running),
+# the install step quits it first, swaps the .app, and relaunches it — so a
+# rebuild is a drop-in replacement, no manual quit/reopen needed.
 #
 # The script installs what is missing (Xcode Command Line Tools, Rust,
 # Tauri CLI) and fetches the models. First run takes a while; later runs
@@ -40,6 +45,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 UNIVERSAL="${UNIVERSAL:-0}"
 OPEN_APP="${OPEN_APP:-1}"
+STOP_APP="${STOP_APP:-1}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/Applications}"
 CLEANUP="${CLEANUP:-1}"
 CONFIRM="${CONFIRM:-1}"
@@ -280,7 +286,7 @@ ensure_tauri_cli() {
 }
 
 # ------------------------------------------------------------------ setup
-log "TinyDict local build — UNIVERSAL=$UNIVERSAL, INSTALL_DIR=$INSTALL_DIR, OPEN_APP=$OPEN_APP, CLEANUP=$CLEANUP, CONFIRM=$CONFIRM"
+log "TinyDict local build — UNIVERSAL=$UNIVERSAL, INSTALL_DIR=$INSTALL_DIR, OPEN_APP=$OPEN_APP, STOP_APP=$STOP_APP, CLEANUP=$CLEANUP, CONFIRM=$CONFIRM"
 ensure_xcode_clt
 ensure_rust
 ensure_tauri_cli
@@ -399,14 +405,45 @@ else
     || warn "codesign --verify failed (ad-hoc) — installing anyway"
 fi
 
+# Quit a running installed copy before swapping the bundle. Graceful first
+# (Apple event by bundle id, so only TinyDict is targeted), then TERM, then
+# KILL. No-op when nothing is running. Process name is the binary name
+# (`tinydict`, from src-tauri/Cargo.toml); bundle id is from tauri.conf.json.
+stop_installed_app() {
+  pgrep -x tinydict >/dev/null 2>&1 || return 0
+  log "stopping running TinyDict (update: replacing installed copy)"
+  osascript -e 'quit app id "dev.tinydict.desktop"' >/dev/null 2>&1 || true
+  local i
+  for i in $(seq 1 25); do pgrep -x tinydict >/dev/null 2>&1 || return 0; sleep 0.2; done
+  pkill -x tinydict 2>/dev/null || true
+  for i in $(seq 1 10); do pgrep -x tinydict >/dev/null 2>&1 || return 0; sleep 0.2; done
+  pkill -9 -x tinydict 2>/dev/null || true
+  for i in $(seq 1 10); do pgrep -x tinydict >/dev/null 2>&1 || break; sleep 0.2; done
+  pgrep -x tinydict >/dev/null 2>&1 && warn "TinyDict still running after SIGKILL — replacing anyway" || true
+}
+
 # ------------------------------------------------------------------ install
 step "Installing"
 mkdir -p "$INSTALL_DIR"
-log "copying $APP -> $INSTALL_DIR/TinyDict.app"
+# Stage the new bundle next to the destination first: if the copy fails, the
+# old (possibly running) install is untouched. Only once the new bundle is
+# fully in place do we stop the old copy and swap.
+STAGED="$INSTALL_DIR/.TinyDict.app.tmp.$$"
+rm -rf "$STAGED"
+log "copying $APP -> $STAGED"
+cp -R "$APP" "$STAGED"
+[ -d "$STAGED" ] || {
+  echo "Copy failed: $STAGED does not exist after cp -R (source: $APP)" >&2
+  exit 1
+}
+if [ "$STOP_APP" = "1" ]; then
+  stop_installed_app
+fi
+log "replacing $INSTALL_DIR/TinyDict.app"
 rm -rf "$INSTALL_DIR/TinyDict.app"
-cp -R "$APP" "$INSTALL_DIR/TinyDict.app"
+mv "$STAGED" "$INSTALL_DIR/TinyDict.app"
 [ -d "$INSTALL_DIR/TinyDict.app" ] || {
-  echo "Copy failed: $INSTALL_DIR/TinyDict.app does not exist after cp -R (source: $APP)" >&2
+  echo "Install failed: $INSTALL_DIR/TinyDict.app missing after swap (staged: $STAGED)" >&2
   exit 1
 }
 ok "installed: $INSTALL_DIR/TinyDict.app"
