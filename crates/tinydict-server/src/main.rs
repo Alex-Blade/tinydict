@@ -1,0 +1,93 @@
+//! TinyDict Wyoming STT server (production entry point).
+//!
+//!   tinydict-server [--config FILE] [--bind HOST] [--port 10300]
+//!       [--models DIR] [--app-data DIR] [--default-lang ru]
+//!       [--threads N] [--max-utterance-secs 60]
+//!       [--zeroconf] [--name INSTANCE]
+//!
+//! Passive: no microphone, no dictation engine. With `--zeroconf` the
+//! server announces itself as `_wyoming._tcp.local.` so Home Assistant
+//! discovers it without manual host/port entry. Wyoming has no
+//! authentication by design — run it on a trusted LAN only.
+
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+
+use tinydict_core::wyoming::{self, LaunchConfig};
+
+fn main() {
+    env_logger::init();
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let launch = wyoming::parse_args(&args)?;
+    let server_config = launch.to_server_config()?;
+    let transcriber = wyoming::load_transcriber(&launch)?;
+
+    let serve_config = server_config.clone();
+    let handle = std::thread::spawn(move || wyoming::serve(transcriber, serve_config));
+    // Keep the daemon alive for the whole process lifetime; SIGTERM from
+    // systemd/Docker terminates the process (no goodbye packet — acceptable).
+    let _mdns = if launch.zeroconf {
+        Some(register_mdns(&launch, &server_config)?)
+    } else {
+        None
+    };
+    let result = handle
+        .join()
+        .map_err(|_| "server thread panicked".to_string())?;
+    result
+}
+
+/// Announces `_wyoming._tcp.local.` via mDNS. Returns the daemon, which
+/// must outlive the announcement.
+fn register_mdns(
+    launch: &LaunchConfig,
+    server_config: &wyoming::ServerConfig,
+) -> Result<mdns_sd::ServiceDaemon, String> {
+    let ip = if server_config.bind.ip().is_unspecified() {
+        local_ip()?
+    } else {
+        server_config.bind.ip()
+    };
+    let host = format!("{ip}.local.");
+    let instance = launch
+        .zeroconf_name
+        .clone()
+        .unwrap_or_else(|| "tinydict".to_string());
+    let props: Vec<(&str, &str)> = vec![("model", "tinyasr")];
+    let info = mdns_sd::ServiceInfo::new(
+        "_wyoming._tcp.local.",
+        &instance,
+        &host,
+        &ip.to_string(),
+        server_config.bind.port(),
+        &props[..],
+    )
+    .map_err(|e| format!("build mDNS service info: {e}"))?;
+    let daemon = mdns_sd::ServiceDaemon::new().map_err(|e| format!("mDNS daemon: {e}"))?;
+    daemon
+        .register(info)
+        .map_err(|e| format!("mDNS register: {e}"))?;
+    log::info!(
+        "tinydict-wyoming: announcing {instance}._wyoming._tcp.local. at {ip}:{}",
+        server_config.bind.port()
+    );
+    Ok(daemon)
+}
+
+/// The IP a UDP packet to the mDNS multicast group would leave from
+/// (same trick as `wyoming`'s Python zeroconf helper).
+fn local_ip() -> Result<IpAddr, String> {
+    let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {e}"))?;
+    sock.connect("224.0.0.251:1")
+        .map_err(|e| format!("udp connect: {e}"))?;
+    let addr: SocketAddr = sock
+        .local_addr()
+        .map_err(|e| format!("udp local_addr: {e}"))?;
+    Ok(addr.ip())
+}

@@ -113,6 +113,30 @@ the real listener), runs the phrase matcher, and prints detection hits,
 latency, CPU time and RTF. `wakeword-live` runs the real `Listener` on the
 real microphone (prints when the phrase is detected).
 
+## Wyoming STT server (Home Assistant)
+
+Passive speech-to-text service: no microphone, no dictation engine. Build
+the standalone binary (or use the harness subcommand for development):
+
+```sh
+cargo build --release -p tinydict-server
+./target/release/tinydict-server --models models --zeroconf   # :10300
+
+cargo run -p tinydict-harness -- wyoming --models models --port 10300
+```
+
+With `--zeroconf` the server announces `_wyoming._tcp.local.` via mDNS.
+In Home Assistant: Settings → Devices & services → Add Integration →
+**Wyoming Protocol** (host:port, or discovered via mDNS), then Voice
+assistants → Add assistant (STT = TinyDict, wake word = openWakeWord on
+the satellite, TTS = Piper). A `key = value` config file is supported:
+`--config FILE` (CLI flags override it); see
+`deploy/tinydict-server.conf.example`.
+
+Packaging: `deploy/tinydict-server.service` (systemd) and
+`docker/Dockerfile` (needs `--network host` for mDNS). Wyoming has no
+authentication by design — LAN only.
+
 ## Configuration
 
 `~/.config/dev.tinydict.desktop/config.json` (Linux), `%APPDATA%\dev.tinydict.desktop\config.json`

@@ -1,0 +1,32 @@
+# TinyDict Wyoming STT server for Home Assistant.
+#
+# Install:
+#   sudo cp target/release/tinydict-server /usr/local/bin/
+#   sudo mkdir -p /usr/share/tinydict/models /var/lib/tinydict
+#   sudo cp models/*.gz /usr/share/tinydict/models/
+#   sudo cp deploy/tinydict-server.service /etc/systemd/system/
+#   sudo systemctl enable --now tinydict-server
+#
+# Wyoming has no authentication by design — bind to a trusted LAN only.
+# Edit --bind if the host should not be reachable from other interfaces.
+# To stop mDNS announcement, remove --zeroconf (HA then needs host:port).
+
+[Unit]
+Description=TinyDict Wyoming STT server (Home Assistant)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/tinydict-server \
+    --bind 0.0.0.0 --port 10300 \
+    --models /usr/share/tinydict/models \
+    --app-data /var/lib/tinydict \
+    --default-lang ru \
+    --zeroconf
+Environment=RUST_LOG=info
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

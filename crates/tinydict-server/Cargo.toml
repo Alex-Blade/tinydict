@@ -1,0 +1,14 @@
+[package]
+name = "tinydict-server"
+description = "TinyDict Wyoming STT server for Home Assistant (passive, no microphone)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tinydict-core = { path = "../tinydict-core" }
+# mDNS announcement only; the Wyoming transport itself stays in tinydict-core.
+mdns-sd = "0.23"
+env_logger = "0.11"
+log = "0.4"

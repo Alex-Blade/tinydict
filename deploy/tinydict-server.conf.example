@@ -1,0 +1,13 @@
+# TinyDict Wyoming STT server config (key = value, one per line).
+# CLI flags override this file. See `tinydict-server --help` (flags below).
+# Uncomment and adapt, then start with: tinydict-server --config /etc/tinydict/server.conf
+
+# bind = 0.0.0.0
+# port = 10300
+# models = /usr/share/tinydict/models
+# app_data = /var/lib/tinydict
+# default_lang = ru
+# threads = 4
+# max_utterance_secs = 60
+# zeroconf = true
+# name = tinydict

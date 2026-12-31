@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["src-tauri", "crates/tinydict-core", "crates/tinydict-harness"]
+members = ["src-tauri", "crates/tinydict-core", "crates/tinydict-harness", "crates/tinydict-server"]
 
 [workspace.package]
 version = "0.2.0"
