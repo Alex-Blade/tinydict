@@ -14,20 +14,24 @@
 //!   tinydict-harness wakeword-live [--phrase P] [--secs N]
 //!                                              — real listener on the microphone
 //!   tinydict-harness delete N [--combo C]     — delete N words (bench/manual)
+//!   tinydict-harness wyoming [--bind HOST] [--port PORT]
+//!                                              — Wyoming STT server (HA integration)
 //!
 //! On Linux/macOS without audio devices, record/transcribe work via --file.
 
 use std::io::stdin;
 use std::path::PathBuf;
 
+use std::sync::Arc;
+
 use tinydict_core::config::{Injection, Language};
-use tinydict_core::{asr::AsrEngine, audio, bundle, engine, inject, wakeword, wav};
+use tinydict_core::{asr::AsrEngine, audio, bundle, engine, inject, wakeword, wav, wyoming};
 
 fn main() {
     env_logger::init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first() else {
-        eprintln!("usage: tinydict-harness <list-mics|record|transcribe|type|engine|wakeword|wakeword-live> [args]");
+        eprintln!("usage: tinydict-harness <list-mics|record|transcribe|type|engine|wakeword|wakeword-live|delete|wyoming> [args]");
         std::process::exit(2);
     };
     let rest = &args[1..];
@@ -40,6 +44,7 @@ fn main() {
         "wakeword" => cmd_wakeword(rest),
         "wakeword-live" => cmd_wakeword_live(rest),
         "delete" => cmd_delete(rest),
+        "wyoming" => cmd_wyoming(rest),
         other => {
             eprintln!("unknown command: {other}");
             std::process::exit(2);
@@ -191,6 +196,90 @@ fn cmd_transcribe(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Wyoming STT server for Home Assistant: passive, no microphone / dictation.
+/// Models load once; decoding is serialized inside `TinyAsrTranscriber`.
+fn cmd_wyoming(args: &[String]) -> Result<(), String> {
+    let mut bind_host = "0.0.0.0".to_string();
+    let mut port: u16 = 10300;
+    let mut models_dir = PathBuf::from("models");
+    let mut work_dir = std::env::temp_dir().join("tinydict-wyoming");
+    let mut default_lang = "ru".to_string();
+    let mut threads: Option<usize> = None;
+    let mut max_utterance_secs: u64 = 60;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bind" => {
+                bind_host = args.get(i + 1).ok_or("--bind needs a value")?.clone();
+                i += 1;
+            }
+            "--port" => {
+                port = args
+                    .get(i + 1)
+                    .ok_or("--port needs a value")?
+                    .parse()
+                    .map_err(|_| "--port must be a number")?;
+                i += 1;
+            }
+            "--models" => {
+                models_dir = PathBuf::from(args.get(i + 1).ok_or("--models needs a value")?);
+                i += 1;
+            }
+            "--app-data" | "--work" => {
+                work_dir = PathBuf::from(args.get(i + 1).ok_or("--app-data needs a value")?);
+                i += 1;
+            }
+            "--default-lang" => {
+                let v = args.get(i + 1).ok_or("--default-lang needs a value")?.clone();
+                if !matches!(v.as_str(), "en" | "ru" | "uk") {
+                    return Err(format!("bad default-lang: {v} (en|ru|uk)"));
+                }
+                default_lang = v;
+                i += 1;
+            }
+            "--threads" => {
+                threads = Some(
+                    args.get(i + 1)
+                        .ok_or("--threads needs a value")?
+                        .parse()
+                        .map_err(|_| "--threads must be a number")?,
+                );
+                i += 1;
+            }
+            "--max-utterance-secs" => {
+                max_utterance_secs = args
+                    .get(i + 1)
+                    .ok_or("--max-utterance-secs needs a value")?
+                    .parse()
+                    .map_err(|_| "--max-utterance-secs must be a number")?;
+                i += 1;
+            }
+            v => return Err(format!("unknown arg: {v}")),
+        }
+        i += 1;
+    }
+    let bind: std::net::SocketAddr = if bind_host.contains(':') {
+        bind_host.parse().map_err(|_| format!("bad --bind: {bind_host}"))?
+    } else {
+        format!("{bind_host}:{port}")
+            .parse()
+            .map_err(|_| format!("bad --bind/--port: {bind_host}:{port}"))?
+    };
+    let paths = bundle::ensure_models(&models_dir, &work_dir)?;
+    println!("models unpacked to {}", work_dir.join("models").display());
+    let engine = AsrEngine::load(&paths, threads.unwrap_or_else(AsrEngine::recommended_threads))?;
+    println!("langs: {:?}", engine.languages());
+    let config = wyoming::ServerConfig {
+        bind,
+        default_lang,
+        max_utterance_secs,
+    };
+    wyoming::serve(
+        Arc::new(wyoming::TinyAsrTranscriber::new(engine)),
+        config,
+    )
 }
 
 fn cmd_type(args: &[String]) -> Result<(), String> {
