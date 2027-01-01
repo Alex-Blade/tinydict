@@ -8,11 +8,13 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
 use crate::asr::AsrEngine;
+use crate::bundle;
 use crate::resample;
 
 /// Any speech-to-text backend the Wyoming server can drive.
@@ -82,6 +84,217 @@ impl Default for ServerConfig {
             max_utterance_secs: 60,
         }
     }
+}
+
+/// User-facing launch options shared by the harness subcommand and the
+/// standalone `tinydict-server` binary.
+///
+/// `--config` loads a `key = value` file first; CLI flags always win.
+/// `zeroconf` is honoured only by the standalone server (the harness is a
+/// dev tool and serves without mDNS announcement).
+#[derive(Debug, Clone)]
+pub struct LaunchConfig {
+    /// Host part of the bind address, or a full `host:port` (then `port` is ignored).
+    pub bind_host: String,
+    pub port: u16,
+    pub models_dir: PathBuf,
+    /// Directory models are unpacked into (`<app_data>/models`).
+    pub app_data_dir: PathBuf,
+    pub default_lang: String,
+    pub threads: Option<usize>,
+    pub max_utterance_secs: u64,
+    pub zeroconf: bool,
+    pub zeroconf_name: Option<String>,
+}
+
+impl Default for LaunchConfig {
+    fn default() -> Self {
+        Self {
+            bind_host: "0.0.0.0".to_string(),
+            port: 10300,
+            models_dir: PathBuf::from("models"),
+            app_data_dir: std::env::temp_dir().join("tinydict-wyoming"),
+            default_lang: "ru".to_string(),
+            threads: None,
+            max_utterance_secs: 60,
+            zeroconf: false,
+            zeroconf_name: None,
+        }
+    }
+}
+
+fn parse_num<T: std::str::FromStr>(flag: &str, value: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("{flag} must be a number: {value:?}"))
+}
+
+fn validate_default_lang(v: &str) -> Result<String, String> {
+    if matches!(v, "en" | "ru" | "uk") {
+        Ok(v.to_string())
+    } else {
+        Err(format!("bad default-lang: {v} (en|ru|uk)"))
+    }
+}
+
+fn apply_config_value(cfg: &mut LaunchConfig, key: &str, value: &str) -> Result<(), String> {
+    match key {
+        "bind" => cfg.bind_host = value.to_string(),
+        "port" => cfg.port = parse_num("--port", value)?,
+        "models" => cfg.models_dir = PathBuf::from(value),
+        "app_data" | "app-data" => cfg.app_data_dir = PathBuf::from(value),
+        "default_lang" | "default-lang" => cfg.default_lang = validate_default_lang(value)?,
+        "threads" => cfg.threads = Some(parse_num("--threads", value)?),
+        "max_utterance_secs" | "max-utterance-secs" => {
+            cfg.max_utterance_secs = parse_num("--max-utterance-secs", value)?
+        }
+        "zeroconf" => {
+            cfg.zeroconf = match value {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => return Err(format!("bad zeroconf value: {value:?} (true|false)")),
+            }
+        }
+        "name" => cfg.zeroconf_name = Some(value.to_string()),
+        other => return Err(format!("unknown config key: {other:?}")),
+    }
+    Ok(())
+}
+
+/// Loads a `key = value` config file (one per line, `#` comments allowed).
+pub fn load_config_file(path: &Path) -> Result<LaunchConfig, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("read config {}: {e}", path.display()))?;
+    let mut cfg = LaunchConfig::default();
+    for (lineno, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!(
+                "{}:{}: expected `key = value`, got {raw:?}",
+                path.display(),
+                lineno + 1
+            ));
+        };
+        apply_config_value(&mut cfg, key.trim(), value.trim())?;
+    }
+    Ok(cfg)
+}
+
+/// Parses CLI flags into a [`LaunchConfig`]. `--config` is applied first,
+/// then every other flag overrides it.
+pub fn parse_args(args: &[String]) -> Result<LaunchConfig, String> {
+    let mut cfg = LaunchConfig::default();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--config" {
+            let path = args.get(i + 1).ok_or("--config needs a value")?.clone();
+            cfg = load_config_file(Path::new(&path))?;
+            i += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 2; // already applied in the first pass
+                continue;
+            }
+            "--bind" => {
+                cfg.bind_host = args.get(i + 1).ok_or("--bind needs a value")?.clone();
+                i += 1;
+            }
+            "--port" => {
+                cfg.port = parse_num("--port", args.get(i + 1).ok_or("--port needs a value")?)?;
+                i += 1;
+            }
+            "--models" => {
+                cfg.models_dir = PathBuf::from(args.get(i + 1).ok_or("--models needs a value")?);
+                i += 1;
+            }
+            "--app-data" | "--work" => {
+                cfg.app_data_dir =
+                    PathBuf::from(args.get(i + 1).ok_or("--app-data needs a value")?);
+                i += 1;
+            }
+            "--default-lang" => {
+                cfg.default_lang =
+                    validate_default_lang(args.get(i + 1).ok_or("--default-lang needs a value")?)?;
+                i += 1;
+            }
+            "--threads" => {
+                cfg.threads = Some(parse_num(
+                    "--threads",
+                    args.get(i + 1).ok_or("--threads needs a value")?,
+                )?);
+                i += 1;
+            }
+            "--max-utterance-secs" => {
+                cfg.max_utterance_secs = parse_num(
+                    "--max-utterance-secs",
+                    args.get(i + 1)
+                        .ok_or("--max-utterance-secs needs a value")?,
+                )?;
+                i += 1;
+            }
+            "--zeroconf" => cfg.zeroconf = true,
+            "--name" => {
+                cfg.zeroconf_name = Some(args.get(i + 1).ok_or("--name needs a value")?.clone());
+                i += 1;
+            }
+            v => return Err(format!("unknown arg: {v}")),
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
+impl LaunchConfig {
+    /// Resolves `bind_host`/`port` into a [`SocketAddr`].
+    pub fn to_server_config(&self) -> Result<ServerConfig, String> {
+        let bind: SocketAddr = if self.bind_host.contains(':') {
+            self.bind_host
+                .parse()
+                .map_err(|_| format!("bad --bind: {}", self.bind_host))?
+        } else {
+            format!("{}:{}", self.bind_host, self.port)
+                .parse()
+                .map_err(|_| format!("bad --bind/--port: {}:{}", self.bind_host, self.port))?
+        };
+        Ok(ServerConfig {
+            bind,
+            default_lang: self.default_lang.clone(),
+            max_utterance_secs: self.max_utterance_secs,
+        })
+    }
+}
+
+/// Unpacks models and loads [`AsrEngine`] once, wrapped as a [`Transcriber`].
+pub fn load_transcriber(launch: &LaunchConfig) -> Result<Arc<dyn Transcriber>, String> {
+    let paths = bundle::ensure_models(&launch.models_dir, &launch.app_data_dir)?;
+    println!(
+        "models unpacked to {}",
+        launch.app_data_dir.join("models").display()
+    );
+    let engine = AsrEngine::load(
+        &paths,
+        launch
+            .threads
+            .unwrap_or_else(AsrEngine::recommended_threads),
+    )?;
+    println!("langs: {:?}", engine.languages());
+    Ok(Arc::new(TinyAsrTranscriber::new(engine)))
+}
+
+/// Loads models and serves Wyoming forever. Shared by the harness
+/// subcommand and the standalone server binary.
+pub fn run(launch: LaunchConfig) -> Result<(), String> {
+    let config = launch.to_server_config()?;
+    let transcriber = load_transcriber(&launch)?;
+    serve(transcriber, config)
 }
 
 /// One Wyoming event: header fields merged with any `data` payload, plus the
@@ -519,6 +732,72 @@ mod tests {
         assert_eq!(pick_language(t.as_ref(), &[], Some("uk"), "en"), "uk");
         // Unsupported request falls back to detection.
         assert_eq!(pick_language(t.as_ref(), &[], Some("de"), "en"), "ru");
+    }
+
+    #[test]
+    fn parse_args_defaults_and_overrides() {
+        let cfg = parse_args(&[]).unwrap();
+        assert_eq!(cfg.port, 10300);
+        assert_eq!(cfg.default_lang, "ru");
+        assert_eq!(cfg.max_utterance_secs, 60);
+        assert!(!cfg.zeroconf);
+
+        let cfg = parse_args(&[
+            "--bind".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            "10301".into(),
+            "--default-lang".into(),
+            "en".into(),
+            "--threads".into(),
+            "2".into(),
+            "--zeroconf".into(),
+            "--name".into(),
+            "test-box".into(),
+        ])
+        .unwrap();
+        assert_eq!(cfg.bind_host, "127.0.0.1");
+        assert_eq!(cfg.port, 10301);
+        assert_eq!(cfg.default_lang, "en");
+        assert_eq!(cfg.threads, Some(2));
+        assert!(cfg.zeroconf);
+        assert_eq!(cfg.zeroconf_name.as_deref(), Some("test-box"));
+        let server = cfg.to_server_config().unwrap();
+        assert_eq!(server.bind.to_string(), "127.0.0.1:10301");
+    }
+
+    #[test]
+    fn parse_args_rejects_bad_lang_and_unknown_flag() {
+        assert!(parse_args(&["--default-lang".into(), "de".into()]).is_err());
+        assert!(parse_args(&["--nope".into()]).is_err());
+        assert!(parse_args(&["--port".into()]).is_err());
+    }
+
+    #[test]
+    fn config_file_is_loaded_and_cli_wins() {
+        let path =
+            std::env::temp_dir().join(format!("tinydict-wyoming-test-{}.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "# comment\nbind = 127.0.0.1\nport = 10302\ndefault_lang = uk\nthreads = 3\n",
+        )
+        .unwrap();
+        let cfg = parse_args(&["--config".into(), path.to_string_lossy().into()]).unwrap();
+        assert_eq!(cfg.bind_host, "127.0.0.1");
+        assert_eq!(cfg.port, 10302);
+        assert_eq!(cfg.default_lang, "uk");
+        assert_eq!(cfg.threads, Some(3));
+
+        let cfg = parse_args(&[
+            "--config".into(),
+            path.to_string_lossy().into(),
+            "--port".into(),
+            "10303".into(),
+        ])
+        .unwrap();
+        assert_eq!(cfg.port, 10303);
+        assert_eq!(cfg.default_lang, "uk");
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
