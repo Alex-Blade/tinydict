@@ -15,7 +15,8 @@ pub fn read_wav(path: &Path) -> Result<WavAudio, String> {
     decode_wav(&bytes)
 }
 
-fn decode_wav(bytes: &[u8]) -> Result<WavAudio, String> {
+/// Decodes WAV bytes (no filesystem access) → mono f32, no resampling.
+pub fn decode_wav(bytes: &[u8]) -> Result<WavAudio, String> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("not a RIFF/WAVE file".to_string());
     }

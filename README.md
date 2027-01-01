@@ -137,6 +137,13 @@ Packaging: `deploy/tinydict-server.service` (systemd) and
 `docker/Dockerfile` (needs `--network host` for mDNS). Wyoming has no
 authentication by design — LAN only.
 
+For non-HA clients, `--http` serves an OpenAI-compatible HTTP API on
+`:8080`: `GET /health`, `GET /v1/models`, and
+`POST /v1/audio/transcriptions` (multipart `file` = WAV or raw PCM16,
+optional `language` = `en`/`ru`/`uk`/`auto`; or a raw body with
+`?rate=`/`?language=`). Set `--http-token` (or `TINYDICT_HTTP_TOKEN`)
+for anything beyond loopback; requests are rate-limited per IP.
+
 ## Configuration
 
 `~/.config/dev.tinydict.desktop/config.json` (Linux), `%APPDATA%\dev.tinydict.desktop\config.json`

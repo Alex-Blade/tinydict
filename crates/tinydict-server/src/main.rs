@@ -4,11 +4,16 @@
 //!       [--models DIR] [--app-data DIR] [--default-lang ru]
 //!       [--threads N] [--max-utterance-secs 60]
 //!       [--zeroconf] [--name INSTANCE]
+//!       [--http] [--http-bind HOST] [--http-port 8080]
+//!       [--http-token TOKEN] [--http-rate-limit 60] [--http-max-body-mb 25]
 //!
 //! Passive: no microphone, no dictation engine. With `--zeroconf` the
 //! server announces itself as `_wyoming._tcp.local.` so Home Assistant
-//! discovers it without manual host/port entry. Wyoming has no
-//! authentication by design — run it on a trusted LAN only.
+//! discovers it without manual host/port entry. With `--http` an
+//! OpenAI-compatible HTTP API (`POST /v1/audio/transcriptions`) is
+//! served on the HTTP bind/port for non-HA clients. Wyoming has no
+//! authentication by design — run it on a trusted LAN only; set an
+//! HTTP token for the HTTP API.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 
@@ -28,8 +33,24 @@ fn run() -> Result<(), String> {
     let server_config = launch.to_server_config()?;
     let transcriber = wyoming::load_transcriber(&launch)?;
 
+    // Share the same loaded models between Wyoming and HTTP: decode is
+    // serialized inside the transcriber, so both queue on one engine.
+    let http_transcriber = if launch.http {
+        Some(std::sync::Arc::clone(&transcriber))
+    } else {
+        None
+    };
     let serve_config = server_config.clone();
     let handle = std::thread::spawn(move || wyoming::serve(transcriber, serve_config));
+    let http_handle = match http_transcriber {
+        Some(http_transcriber) => {
+            let http_config = launch.to_http_config()?;
+            Some(std::thread::spawn(move || {
+                tinydict_core::http::serve_http(http_transcriber, http_config)
+            }))
+        }
+        None => None,
+    };
     // Keep the daemon alive for the whole process lifetime; SIGTERM from
     // systemd/Docker terminates the process (no goodbye packet — acceptable).
     let _mdns = if launch.zeroconf {
@@ -39,7 +60,15 @@ fn run() -> Result<(), String> {
     };
     let result = handle
         .join()
-        .map_err(|_| "server thread panicked".to_string())?;
+        .map_err(|_| "wyoming server thread panicked".to_string())?;
+    if let Some(http_handle) = http_handle {
+        let http_result = http_handle
+            .join()
+            .map_err(|_| "http server thread panicked".to_string())?;
+        if let Err(e) = http_result {
+            return Err(format!("http server: {e}"));
+        }
+    }
     result
 }
 
@@ -64,7 +93,7 @@ fn register_mdns(
         "_wyoming._tcp.local.",
         &instance,
         &host,
-        &ip.to_string(),
+        ip.to_string(),
         server_config.bind.port(),
         &props[..],
     )
